@@ -86,13 +86,6 @@ export default function Settings() {
           </div>
         ))}
       </div>
-
-      <div className="mt-6 p-4 bg-gray-50 rounded-lg text-sm text-gray-500">
-        <p className="font-medium text-gray-700 mb-1">Demo Credentials</p>
-        <p>Username: <code className="bg-gray-200 px-1 rounded">attorney</code> · Password: <code className="bg-gray-200 px-1 rounded">lawfirm1234</code></p>
-        <p>Username: <code className="bg-gray-200 px-1 rounded">associate</code> · Password: <code className="bg-gray-200 px-1 rounded">lawfirm1234</code></p>
-        <p>Username: <code className="bg-gray-200 px-1 rounded">paralegal</code> · Password: <code className="bg-gray-200 px-1 rounded">lawfirm1234</code></p>
-      </div>
     </div>
   );
 }

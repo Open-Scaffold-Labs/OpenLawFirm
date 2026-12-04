@@ -279,6 +279,14 @@ async function initDb() {
         created_at TIMESTAMP DEFAULT NOW()
       );
 
+      /* ── Step-up single-use token ids (STD-62) ───────────── */
+      CREATE TABLE IF NOT EXISTS olf_stepup_used_jti (
+        jti VARCHAR(64) PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        expires_at TIMESTAMP NOT NULL,
+        used_at TIMESTAMP DEFAULT NOW()
+      );
+
       /* ── Notifications ──────────────────────────────────── */
       CREATE TABLE IF NOT EXISTS olf_notifications (
         id SERIAL PRIMARY KEY,

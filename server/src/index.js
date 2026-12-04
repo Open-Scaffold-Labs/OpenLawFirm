@@ -5,14 +5,21 @@ const jwt = require('jsonwebtoken');
 const { pool, initDb } = require('./db');
 const scaffold = require('./scaffold');
 const integrations = require('./integrations');
+const { stepUpRoute, getSecret: getStepUpSecret } = require('./stepup');
 
 const app = express();
 const PORT = process.env.PORT || 3024;
-const JWT_SECRET = process.env.JWT_SECRET || (() => {
-  if (process.env.NODE_ENV === 'production') throw new Error('JWT_SECRET must be set in production');
-  console.warn('Using fallback JWT_SECRET in development mode');
-  return require('crypto').randomBytes(32).toString('hex');
-})();
+const MIN_SECRET_LENGTH = 32;
+// Read per request; never fall back to a generated/default secret. When unset
+// or too short the app still boots but auth-dependent routes return 503.
+function getJwtSecret() {
+  const s = process.env.JWT_SECRET;
+  return s && s.length >= MIN_SECRET_LENGTH ? s : null;
+}
+function warnMissingSecrets() {
+  if (!getJwtSecret()) console.warn('!!! JWT_SECRET is missing or shorter than 32 chars: login and all authenticated /api routes return 503 until it is set.');
+  if (!getStepUpSecret()) console.warn('!!! STEPUP_SECRET is missing or shorter than 32 chars: /api/auth/step-up and trust disbursement return 503 until it is set.');
+}
 
 app.use(cors({ origin: true, credentials: true }));
 app.use(express.json());
@@ -27,6 +34,8 @@ app.get('/health', (req, res) =>
 
 /* ── Auth middleware ─────────────────────────────────── */
 function auth(req, res, next) {
+  const JWT_SECRET = getJwtSecret();
+  if (!JWT_SECRET) return res.status(503).json({ error: 'Authentication unavailable' });
   const h = req.headers.authorization;
   if (!h) return res.status(401).json({ error: 'No token' });
   try {
@@ -77,6 +86,8 @@ async function logAudit(entityType, entityId, userId, action, detail) {
 // and `passwordHash` (camelCase, ecosystem convention). OpenLawFirm aliases
 // name → full_name in JWT claims and API responses for internal consistency.
 app.post('/api/auth/login', async (req, res) => {
+  const JWT_SECRET = getJwtSecret();
+  if (!JWT_SECRET) return res.status(503).json({ error: 'Authentication unavailable' });
   try {
     const { username, password } = req.body;
     const { rows } = await pool.query('SELECT * FROM users WHERE username = $1', [username]);
@@ -96,6 +107,8 @@ app.post('/api/auth/login', async (req, res) => {
     res.status(500).json({ error: 'Server error' });
   }
 });
+
+app.post('/api/auth/step-up', auth, ...stepUpRoute(pool, logAudit));
 
 app.get('/api/auth/me', auth, async (req, res) => {
   try {
@@ -327,14 +340,19 @@ app.get('/api/analytics/utilization', auth, async (req, res) => {
 });
 
 /* ── Start server ───────────────────────────────────── */
-initDb()
-  .then(() => {
-    app.listen(PORT, () => {
-      console.log(`\n🏛️  OpenLawFirm server running on http://localhost:${PORT}`);
-      console.log(`   Health check: http://localhost:${PORT}/health\n`);
+if (require.main === module) {
+  warnMissingSecrets();
+  initDb()
+    .then(() => {
+      app.listen(PORT, () => {
+        console.log(`\n🏛️  OpenLawFirm server running on http://localhost:${PORT}`);
+        console.log(`   Health check: http://localhost:${PORT}/health\n`);
+      });
+    })
+    .catch(err => {
+      console.error('Failed to initialize database:', err);
+      process.exit(1);
     });
-  })
-  .catch(err => {
-    console.error('Failed to initialize database:', err);
-    process.exit(1);
-  });
+}
+
+module.exports = { app, warnMissingSecrets };
