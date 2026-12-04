@@ -1,4 +1,22 @@
 const express = require('express');
+const { z } = require('zod');
+const { validateBody } = require('../validate');
+const { requireStepUp, amountField } = require('../stepup');
+
+const optText = (n) => z.string().max(n).nullable().optional();
+const depositBody = z.object({
+  trust_account_id: z.number().int().positive(),
+  client_id: z.number().int().positive().nullable().optional(),
+  matter_id: z.number().int().positive().nullable().optional(),
+  amount: amountField,
+  description: optText(1000),
+  check_number: optText(100),
+  reference_number: optText(100),
+}).strict();
+const disbursementBody = depositBody.extend({
+  client_id: z.number().int().positive(),
+  matter_id: z.number().int().positive(),
+}).strict();
 
 module.exports = function (pool, logAudit) {
   const router = express.Router();
@@ -41,7 +59,7 @@ module.exports = function (pool, logAudit) {
   });
 
   /* ── Deposit to trust ─────────────────────────────── */
-  router.post('/deposit', async (req, res) => {
+  router.post('/deposit', validateBody(depositBody), async (req, res) => {
     try {
       const { trust_account_id, client_id, matter_id, amount, description, check_number, reference_number } = req.body;
       if (!amount || parseFloat(amount) <= 0) return res.status(400).json({ error: 'Invalid amount' });
@@ -88,7 +106,8 @@ module.exports = function (pool, logAudit) {
   });
 
   /* ── Disbursement from trust ──────────────────────── */
-  router.post('/disbursement', async (req, res) => {
+  // Money-out: body validated, then fresh step-up verified/consumed, before any DB write.
+  router.post('/disbursement', validateBody(disbursementBody), requireStepUp(pool, 'trust.disbursement'), async (req, res) => {
     try {
       const { trust_account_id, client_id, matter_id, amount, description, check_number, reference_number } = req.body;
       if (!amount || parseFloat(amount) <= 0) return res.status(400).json({ error: 'Invalid amount' });

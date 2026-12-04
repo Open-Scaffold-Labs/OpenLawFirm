@@ -14,6 +14,7 @@ export default function TrustTransactionModal({ open, onClose, onSaved, kind }) 
   const [accounts, setAccounts] = useState([]);
   const [matters, setMatters] = useState([]);
   const [clients, setClients] = useState([]);
+  const [password, setPassword] = useState('');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState(null);
 
@@ -79,8 +80,19 @@ export default function TrustTransactionModal({ open, onClose, onSaved, kind }) 
         check_number: form.check_number || null,
         reference_number: form.reference_number || null,
       };
+      const headers = {};
+      if (kind === 'disbursement') {
+        // STD-62: fresh step-up (password re-entry) bound to this action + amount.
+        const su = await apiFetch('/api/auth/step-up', {
+          method: 'POST',
+          body: JSON.stringify({ password, action: 'trust.disbursement', amount: String(form.amount) }),
+        });
+        if (!su.ok) throw new Error((await su.json()).error || 'Step-up verification failed');
+        headers['X-Step-Up-Token'] = (await su.json()).token;
+      }
       const res = await apiFetch(`/api/trust/${kind}`, {
         method: 'POST',
+        headers,
         body: JSON.stringify(body),
       });
       if (!res.ok) throw new Error((await res.json()).error || `HTTP ${res.status}`);
@@ -90,6 +102,7 @@ export default function TrustTransactionModal({ open, onClose, onSaved, kind }) 
     } catch (err) {
       setError(err.message);
     } finally {
+      setPassword('');
       setSaving(false);
     }
   }
@@ -151,6 +164,11 @@ export default function TrustTransactionModal({ open, onClose, onSaved, kind }) 
           <FormField label="Reference number" name="reference_number"
             value={form.reference_number} onChange={(v) => set('reference_number', v)} />
         </div>
+        {kind === 'disbursement' && (
+          <FormField label="Confirm your password" name="stepup_password" type="password" required
+            value={password} onChange={setPassword}
+            hint="Required to authorize money leaving the trust account" />
+        )}
       </form>
     </Modal>
   );
