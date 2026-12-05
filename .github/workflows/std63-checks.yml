@@ -1,0 +1,593 @@
+name: STD-63 checks (warn-only)
+
+on:
+  pull_request:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  std63:
+    name: STD-63 rls-required and no-blob-storage (warn-only)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Run STD-63 checks (warn-only)
+        env:
+          STD63_SOURCE: "open-scaffold-docs scripts/std63_scan.py v1.0.0 (self-contained; docs repo is private)"
+        run: |
+          python3 - <<'STD63_SCANNER_EOF'
+#!/usr/bin/env python3
+"""STD-63 Production-Grade Data, open-scaffold-docs
+standards/decisions/std-63-production-grade-data.md.
+
+Warn-only, offline heuristics, not a PostgreSQL or source-language parser. No live
+mode (including snapshot age checks); lockfiles are not scanned. DO-block parsing
+is best-effort: only format() with quoted ARRAY/IN table lists is recognized.
+Dynamic SQL, source interpolation, complex DDL and dependency indirection can be
+missed. Filesystem database files are treated as committed candidates without git.
+"""
+import argparse
+import datetime as dt
+import fnmatch
+import json
+import os
+from pathlib import Path
+import re
+import sys
+
+STD63_SCAN_VERSION = "1.0.0"
+RULES = [f"{prefix}-{i}" for prefix in ("RLS", "BLOB") for i in range(1, 8)] + [
+    "EXC-EXPIRED", "EXC-INVALID"]
+SKIP = set(".git node_modules dist build out .next .vercel coverage target vendor "
+           ".venv venv __pycache__ Pods DerivedData".split())
+TEST = set("test tests __tests__ spec fixtures __fixtures__ e2e".split())
+LOCKFILES = set('package-lock.json npm-shrinkwrap.json yarn.lock pnpm-lock.yaml '
+                'bun.lock bun.lockb poetry.lock uv.lock Pipfile.lock Cargo.lock '
+                'Gemfile.lock composer.lock'.split())
+SOURCE = {".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".py"}
+TENANTS = "org_id tenant_id course_id club_id account_id workspace_id practice_id".split()
+IDENT = r'(?:"(?:[^"]|"")+"|[\w$]+)'
+NAME = IDENT + r'(?:\s*\.\s*' + IDENT + r')?'
+
+
+def matches(pattern, text):
+    return re.search(pattern, text, re.I | re.S)
+
+
+def canonical(name):
+    parts = re.split(r'\s*\.\s*', name.strip())
+    parts = [p.strip('"').replace('""', '"').lower() for p in parts]
+    return '.'.join(parts if len(parts) > 1 else ['public'] + parts)
+
+
+def test_path(path):
+    return bool(TEST.intersection(path.parts) or re.search(r'\.(test|spec)\.', path.name))
+
+
+def server_path(path):
+    parts = path.parts[:-1]
+    return 'scripts' not in parts and any(p in {'api', 'routes', 'server'} for p in parts)
+
+
+def line_at(text, offset):
+    return text.count('\n', 0, offset) + 1
+
+
+def sql_clean(text):
+    """Remove nested SQL comments, preserving offsets, newlines and literals."""
+    out, i = list(text), 0
+    while i < len(text):
+        if text.startswith('--', i) or text.startswith('/*', i):
+            start = i
+            if text.startswith('--', i):
+                end = text.find('\n', i)
+                i = len(text) if end < 0 else end
+            else:
+                i, depth = i + 2, 1
+                while i < len(text) and depth:
+                    if text.startswith('/*', i):
+                        depth, i = depth + 1, i + 2
+                    elif text.startswith('*/', i):
+                        depth, i = depth - 1, i + 2
+                    else:
+                        i += 1
+            for j in range(start, i):
+                if out[j] not in '\r\n':
+                    out[j] = ' '
+        else:
+            end = literal_end(text, i)
+            i = end if end is not None else i + 1
+    return ''.join(out)
+
+
+def literal_end(text, i):
+    if text[i] in "'\"":
+        quote, j = text[i], i + 1
+        while j < len(text):
+            if text[j] == quote:
+                if j + 1 < len(text) and text[j + 1] == quote:
+                    j += 2
+                    continue
+                return j + 1
+            if text[j] == '\\':
+                j += 1
+            j += 1
+        return len(text)
+    dollar = re.match(r'\$(?:[A-Za-z_]\w*)?\$', text[i:]) if text[i] == '$' else None
+    if dollar:
+        end = text.find(dollar[0], i + len(dollar[0]))
+        return len(text) if end < 0 else end + len(dollar[0])
+    return None
+
+
+def split_parts(text, delimiter=';', nested=False):
+    start, i, depth = 0, 0, 0
+    while i < len(text):
+        end = literal_end(text, i)
+        if end is not None:
+            i = end
+            continue
+        if text[i] == '(':
+            depth += 1
+        elif text[i] == ')':
+            depth -= 1
+        if text[i] == delimiter and (not nested or depth == 0):
+            if text[start:i].strip():
+                pos = start + len(text[start:i]) - len(text[start:i].lstrip())
+                yield text[pos:i].strip(), pos
+            start = i + 1
+        i += 1
+    if text[start:].strip():
+        pos = start + len(text[start:]) - len(text[start:].lstrip())
+        yield text[pos:].strip(), pos
+
+
+def parentheses(text, start):
+    depth, i = 1, start + 1
+    while i < len(text):
+        end = literal_end(text, i)
+        if end is not None:
+            i = end
+            continue
+        depth += (text[i] == '(') - (text[i] == ')')
+        if depth == 0:
+            return text[start + 1:i]
+        i += 1
+    return text[start + 1:]
+
+
+def table_info(stmt):
+    m = matches(r'^create\s+(?:(?:global|local)\s+)?(?:(temp(?:orary)?|unlogged)\s+)?'
+                r'table\s+(?:if\s+not\s+exists\s+)?(' + NAME + r')', stmt)
+    if not m:
+        return None
+    tail, cols = stmt[m.end():].strip(), {}
+    if tail.startswith('('):
+        for definition, _ in split_parts(parentheses(tail, 0), ',', True):
+            c = matches(r'^(' + IDENT + r')\s+([\w.]+)', definition)
+            if c and c[1].lower() not in {'constraint', 'primary', 'unique', 'foreign', 'check', 'exclude', 'like'}:
+                cols[c[1].strip('"').lower()] = c[2].lower()
+    return dict(name=canonical(m[2]), columns=cols, pk=bool(matches(r'\bprimary\s+key\b', tail)),
+                temp=bool(m[1]), partition=bool(matches(r'^partition\s+of\b', tail)),
+                parent=(canonical(p[1]) if (p := matches(r'^partition\s+of\s+(' + NAME + ')', tail)) else None),
+                derived=bool(matches(r'^\(\s*like\b|^as\s+(?:\(\s*)?select\b', tail)))
+
+
+def expressions(stmt):
+    result = []
+    for m in re.finditer(r'\b(?:using|with\s+check)\s*\(', stmt, re.I):
+        result.append(parentheses(stmt, m.end() - 1))
+    return result
+
+
+def roles(stmt):
+    m = matches(r'\bto\s+(.+?)(?=\busing\b|\bwith\s+check\b|$)', stmt)
+    return {p.strip().strip('"').lower() for p in m[1].split(',')} if m else {'public'}
+
+
+def source_literals(text):
+    # Skip source comments; preserve literal locations, including multiline strings.
+    pattern = r'//[^\n]*|/\*[\s\S]*?\*/|\#[^\n]*|(?P<q>\x27{3}|"{3}|\x27|"|`)(?:\\[\s\S]|(?!(?P=q))[\s\S])*?(?P=q)'
+    for m in re.finditer(pattern, text):
+        if m['q']:
+            size = len(m['q'])
+            yield m[0][size:-size], m.start() + size
+
+
+class Scanner:
+    def __init__(self, root):
+        self.root, self.findings, self.tables = Path(root), [], {}
+        self.enabled, self.forced, self.policies = set(), set(), {}
+        self.views, self.functions, self.grants = {}, {}, []
+        config = self.root / 'osl-data.json'
+        self.config = json.loads(config.read_text()) if config.is_file() else {}
+        self.exposed = set(self.config.get('exposed', ['public']))
+        self.tenants = set(self.config.get('tenantKeys', TENANTS))
+
+    def add(self, rule, file, line, message, table=None):
+        self.findings.append(dict(rule=rule, file=str(file), line=line, message=message, table=table))
+
+    def exposed_name(self, name):
+        return name.split('.')[0] in self.exposed
+
+    def blob_table(self, stmt, file, line, original=None):
+        t = table_info(stmt)
+        if not t:
+            return
+        name, cols = t['name'], t['columns']
+        short = name.split('.')[-1]
+        payload = any(k in {'data', 'blob', 'state', 'state_blob', 'snapshot', 'payload', 'dump'}
+                      and v in {'bytea', 'jsonb', 'json', 'text', 'blob'} for k, v in cols.items())
+        singleton = matches(r'\bcheck\s*\(\s*"?singleton"?\s*(?:\)|=\s*(?:true|1)\s*\))', stmt)
+        shape_a = len(cols) <= 4 and payload and (bool({'id', 'version', 'key'} & cols.keys()) or bool(singleton))
+        if not test_path(file) and not short.startswith('_snap_') and (shape_a or matches(r'(app_state|state_blob|snapshot|kv_store|kv|blob_store)$', short)):
+            self.add('BLOB-3', file, line, f'{name} resembles blob-state storage; use relational rows and columns.', name)
+        if original is not None and (short.startswith('_snap_') or '_snapshot' in short):
+            # Compare only actual comments, including multiline block interiors.
+            clean = sql_clean(original)
+            above = '\n'.join(''.join(c if c != d else ' ' for c, d in zip(a, b))
+                              for a, b in zip(original.splitlines()[max(0, line - 4):line - 1],
+                                              clean.splitlines()[max(0, line - 4):line - 1]))
+            comment = matches(r'drop', above)
+            if not comment:
+                self.add('BLOB-6', file, line, f'{name} snapshot has no nearby drop comment; document a drop date.', name)
+
+    def ddl(self, stmt, file, line):
+        loc = dict(file=file, line=line)
+        t = table_info(stmt)
+        if t:
+            name = t['name']
+            if name not in self.tables or not matches(r'\bif\s+not\s+exists\b', stmt):
+                self.tables[name] = dict(t, **loc)
+            return
+        if matches(r'^do\b', stmt):
+            if matches(r'\bformat\s*\(', stmt):
+                names = []
+                for m in re.finditer(r'\b(?:array\s*\[([^\]]*)\]|in\s*\(([^)]*)\))', stmt, re.I | re.S):
+                    names.extend(re.findall(r"'([^']+)'", m[1] or m[2]))
+                for name in names:
+                    name = canonical(name)
+                    if matches(r'enable\s+row\s+level\s+security', stmt):
+                        self.enabled.add(name)
+                    if matches(r'force\s+row\s+level\s+security', stmt):
+                        self.forced.add(name)
+            return
+        m = matches(r'^alter\s+table\s+(?:if\s+exists\s+)?(?:only\s+)?(' + NAME + r')\s+(.*)', stmt)
+        if m:
+            name, tail = canonical(m[1]), m[2]
+            for action in re.finditer(r'\b(enable|disable|force|no\s+force)\s+row\s+level\s+security', tail, re.I):
+                action = action[1].lower()
+                if action == 'disable':
+                    self.enabled.discard(name)
+                    self.forced.discard(name)
+                elif action == 'enable':
+                    self.enabled.add(name)
+                elif action == 'force':
+                    self.forced.add(name)
+                else:
+                    self.forced.discard(name)
+            if name in self.tables:
+                if matches(r'\badd\s+(?:constraint\s+' + IDENT + r'\s+)?primary\s+key\b', tail):
+                    self.tables[name]['pk'] = True
+                for col in re.finditer(r'\badd\s+(?:column\s+)?(?:if\s+not\s+exists\s+)?(' + IDENT + r')\s+(\w+)', tail, re.I):
+                    if col[1].lower() not in {'constraint', 'primary', 'unique', 'check', 'foreign'}:
+                        self.tables[name]['columns'][col[1].strip('"').lower()] = col[2].lower()
+            return
+        m = matches(r'^drop\s+table\s+(?:if\s+exists\s+)?(.*)', stmt)
+        if m:
+            for item, _ in split_parts(m[1], ',', True):
+                n = matches('^(' + NAME + ')', item)
+                if n:
+                    name = canonical(n[1])
+                    self.tables.pop(name, None)
+                    self.enabled.discard(name)
+                    self.forced.discard(name)
+                    self.policies = {k: v for k, v in self.policies.items() if k[0] != name}
+            return
+        m = matches(r'^(create|alter|drop)\s+policy\s+(?:if\s+exists\s+)?(' + IDENT + r')\s+on\s+(' + NAME + r')(.*)', stmt)
+        if m:
+            key = (canonical(m[3]), m[2].strip('"').lower())
+            if m[1].lower() == 'drop':
+                self.policies.pop(key, None)
+            else:
+                previous = self.policies.get(key, {})
+                tail = m[4]
+                self.policies[key] = dict(loc, table=key[0], name=key[1],
+                    roles=roles(tail) if matches(r'\bto\b', tail) or not previous else previous['roles'],
+                    expr=expressions(tail) or previous.get('expr', []))
+            return
+        m = matches(r'^create\s+(?:or\s+replace\s+)?view\s+(' + NAME + r')(.*)', stmt)
+        if m:
+            self.views[canonical(m[1])] = dict(loc, safe=bool(matches(r'\bwith\s*\([^)]*\bsecurity_invoker\s*=\s*(?:true|on)\b', m[2])))
+        m = matches(r'^alter\s+view\s+(' + NAME + r')\s+set\s*\((.*)', stmt)
+        if m and canonical(m[1]) in self.views:
+            self.views[canonical(m[1])]['safe'] = bool(matches(r'\bsecurity_invoker\s*=\s*(true|on)\b', m[2]))
+        m = matches(r'^create\s+(?:or\s+replace\s+)?function\s+(' + NAME + r')\s*\(', stmt)
+        if m:
+            signature = canonical(m[1]) + '(' + parentheses(stmt, m.end() - 1).lower() + ')'
+            # Dollar/single-quoted function bodies cannot supply function SET options.
+            header, i = [], m.end()
+            while i < len(stmt):
+                end = literal_end(stmt, i)
+                if end is not None:
+                    header.append(' ')
+                    i = end
+                else:
+                    header.append(stmt[i])
+                    i += 1
+            header = ''.join(header)
+            self.functions[signature] = dict(loc, definer=bool(matches(r'\bsecurity\s+definer\b', header)),
+                                             safe=bool(matches(r'\bset\s+search_path\b', header)))
+        m = matches(r'^drop\s+(view|function)\s+(?:if\s+exists\s+)?(' + NAME + ')', stmt)
+        if m:
+            collection = self.views if m[1].lower() == 'view' else self.functions
+            name = canonical(m[2])
+            for key in list(collection):
+                if key == name or key.startswith(name + '('):
+                    collection.pop(key)
+        if matches(r'^(?:grant\b|alter\s+default\s+privileges\b)', stmt) and matches(r'\bgrant\b', stmt):
+            target = matches(r'\bto\s+(.+?)(?:\s+with\s+grant\s+option)?$', stmt)
+            if not target or not ({'anon', 'authenticated', 'public'} & roles('TO ' + target[1])):
+                return
+            schemas, objects, targets = [], '', []
+            m = matches(r'\bin\s+schema\s+(.+?)(?=\s+(?:grant|to)\b)', stmt)
+            if m:
+                schemas = [s.strip().strip('"').lower() for s in m[1].split(',')]
+                objects = m[1]
+            elif matches(r'^alter\s+default', stmt):
+                schemas = list(self.exposed)  # No schema means defaults apply to all schemas.
+                objects = 'default privileges'
+            else:
+                if matches(r'\bon\s+(?:schema|database|type|language|tablespace|foreign|large|procedure|parameter)\b', stmt):
+                    return
+                m = matches(r'\bon\s+(?:(?:table|sequence|function)s?\s+)?(.+?)\s+to\b', stmt)
+                if m:
+                    objects = m[1]
+                    for obj, _ in split_parts(m[1], ',', True):
+                        n = matches('^(' + NAME + ')', obj)
+                        if n:
+                            schemas.append(canonical(n[1]).split('.')[0])
+                            if self.exposed_name(canonical(n[1])):
+                                targets.append(canonical(n[1]))
+            if self.exposed.intersection(schemas):
+                for target_name in targets or [None]:
+                    self.grants.append(dict(loc, table=target_name, message=f'Grant on {target_name or objects} to anon/authenticated/public in exposed schema; use restricted app roles.'))
+
+    def rls_findings(self):
+        def inherited(name, flags, seen=None):
+            seen = set() if seen is None else seen
+            if name in seen:
+                return False
+            seen.add(name)
+            parent = self.tables.get(name, {}).get('parent')
+            return name in flags or bool(parent and inherited(parent, flags, seen))
+        for name, t in self.tables.items():
+            if t['temp'] or not self.exposed_name(name):
+                continue
+            if not inherited(name, self.enabled):
+                self.add('RLS-1', t['file'], t['line'], f'{name} lacks RLS; ENABLE ROW LEVEL SECURITY.', name)
+            elif not inherited(name, self.forced) and not self.config.get('nonOwnerAppRoles', []):
+                self.add('RLS-2', t['file'], t['line'], f'{name} lacks FORCE RLS; FORCE ROW LEVEL SECURITY or document non-owner roles.', name)
+            if not t['pk'] and not t['partition'] and not t['derived']:
+                self.add('RLS-6', t['file'], t['line'], f'{name} has no primary key; add a PRIMARY KEY.', name)
+            tenant = bool(self.tenants & t['columns'].keys())
+            policies = [p for p in self.policies.values() if p['table'] == name]
+            # Partitions inherit parent policies for this static model.
+            if t['parent']:
+                policies += [p for p in self.policies.values() if p['table'] == t['parent']]
+            tenant_pattern = r'\b(?:current_setting|auth\s*\.\s*(?:uid|jwt))\s*\('
+            if self.tenants:
+                tenant_pattern += r'|\b(?:' + '|'.join(re.escape(k) for k in self.tenants) + r')\b'
+            if tenant and any(not matches(tenant_pattern, ' '.join(p['expr'])) for p in policies):
+                self.add('RLS-7', t['file'], t['line'], f'{name} has an unscoped tenant policy; reference tenant keys or auth claims.', name)
+        app_roles = {'anon', 'authenticated', 'public'} | set(self.config.get('appRoles', []))
+        for p in self.policies.values():
+            if p['roles'] & app_roles and any(matches(r"^\s*(?:true|1\s*=\s*1|'t'|'true')\s*$", e) for e in p['expr']):
+                self.add('RLS-3', p['file'], p['line'], f"{p['table']} policy {p['name']} allows all rows; add a scoped predicate.", p['table'])
+        for name, v in self.views.items():
+            if self.exposed_name(name) and not v['safe']:
+                self.add('RLS-5', v['file'], v['line'], f'{name} view bypasses caller RLS; SET (security_invoker = true).', name)
+        for name, f in self.functions.items():
+            if f['definer'] and not f['safe']:
+                self.add('RLS-5', f['file'], f['line'], f'{name} SECURITY DEFINER lacks SET search_path; pin a safe search_path.', name.split('(')[0])
+        for g in self.grants:
+            self.add('RLS-4', g['file'], g['line'], g['message'], g['table'])
+
+    def dependencies(self, file, text):
+        def prohibited(name):
+            return name in {'better-sqlite3', 'sqlite3', 'sql.js', 'libsql', 'nedb', 'lowdb', '@electric-sql/pglite'} or name.startswith('@libsql/') or 'sqlite-wasm' in name
+        def emit(name, offset):
+            self.add('BLOB-1', file, line_at(text, offset), f'{name} runtime database dependency; use the shared relational database.')
+        if file.name == 'package.json':
+            data = json.loads(text)
+            for section in ('dependencies', 'optionalDependencies', 'peerDependencies'):
+                marker = re.search(r'"' + section + r'"\s*:\s*\{', text)
+                for name in data.get(section, {}):
+                    if prohibited(name):
+                        m = re.search(re.escape(json.dumps(name)) + r'\s*:', text[marker.end():])
+                        emit(name, marker.end() + m.start())
+        elif re.fullmatch(r'requirements.*\.txt', file.name) or file.name == 'pyproject.toml':
+            section, runtime = '', file.name != 'pyproject.toml'
+            for m in re.finditer(r'^.*$', text, re.M):
+                s = m[0].split('#', 1)[0].strip()
+                if s.startswith('[') and not s.startswith('["'):
+                    section = s.strip('[]')
+                    runtime = section in {'project', 'project.optional-dependencies', 'tool.poetry.dependencies'} or section.startswith('tool.poetry.extras')
+                if not runtime or re.match(r'(?:requires-python|build-system|name|description|version)\s*=', s):
+                    continue
+                for dep in re.finditer(r'(?<![\w.-])(@[\w-]+/[\w.-]+|[\w]+(?:[.-][\w]+)*)(?![\w.-])', s.lower()):
+                    if prohibited(dep[1]):
+                        emit(dep[1], m.start())
+        elif file.name == 'Package.swift':
+            for m in re.finditer(r'SQLite\.swift|\bGRDB(?:\.swift)?\b', text, re.I):
+                emit(m[0], m.start())
+
+    def source(self, file, text, exempt):
+        if not exempt:
+            if file.suffix == '.py':
+                pattern = r'^[ \t]*(?:import\s+[^\n;]*\bsqlite3\b|from\s+sqlite3\b)'
+            else:
+                pattern = r'''(?:\bfrom\s*|\bimport\s*(?:\(\s*)?|\brequire\s*\(\s*)['"]node:sqlite['"]'''
+            for m in re.finditer(pattern, text, re.M):
+                self.add('BLOB-1', file, line_at(text, m.start()), 'sqlite3/node:sqlite import; use the shared relational database.')
+        if not exempt and file.suffix in {'.js', '.ts', '.mjs', '.cjs', '.py'} and re.search(r'create\s+table', text, re.I):
+            for literal, offset in source_literals(text):
+                if not re.search(r'create\s+table', literal, re.I):
+                    continue
+                for stmt, pos in split_parts(sql_clean(literal)):
+                    self.blob_table(stmt, file, line_at(text, offset + pos))
+        if exempt:
+            return
+        lines, last = text.splitlines(), -31
+        for i, line in enumerate(lines):
+            if not matches(r'\b(gzip\w*|gunzip\w*|deflate\w*|inflate\w*|brotli\w*|zlib)\b', line):
+                continue
+            window = '\n'.join(lines[max(0, i - 30):i + 31])
+            if i - last >= 30 and matches(r'\b(?:INSERT|UPSERT|UPDATE)\b|\.(?:upsert|put|upload)\(', window) and matches(r'(snapshot|state|db|blob)', window):
+                self.add('BLOB-4', file, i + 1, 'Compressed state near a database write; store relational rows instead of serialized blobs.')
+                last = i
+        if not server_path(file):
+            return
+        for i, line in enumerate(lines):
+            if (matches(r'\b(?:writeFile|writeFileSync|appendFile|appendFileSync)\s*\(', line) and matches(r'\.json|data/', '\n'.join(lines[i:i + 3]))) or matches(r'''(?:\bfrom\s*|\bimport\s*(?:\(\s*)?|\brequire\s*\(\s*)['"]lowdb(?:/[^'"]*)?['"]|\bJSONFile\s*\(''', line):
+                self.add('BLOB-5', file, i + 1, 'Server file/lowdb persistence; store application records in the shared database.')
+            m = re.match(r'(?:const|let|var)\s+(\w+)\s*=\s*(?:new\s+(?:Map|Set)\s*\(|\[\s*\]|\{\s*\})', line)
+            if m and matches(r'store|db|cache|sessions|records|users|bookings|orders|tenants', m[1]) and 'osl:cache rebuildable' not in '\n'.join(lines[max(0, i - 1):i + 1]):
+                name = re.escape(m[1])
+                if matches(r'\b' + name + r'\s*(?:\.\s*(?:set|push|add|delete)\s*\(|\[[^\]\n]*\]\s*=(?!=))', '\n'.join(lines[i + 1:])):
+                    self.add('BLOB-7', file, i + 1, f'{m[1]} is a mutable module store; persist records or mark a rebuildable cache.')
+
+    def exceptions(self):
+        file = self.root / 'osl-data-exceptions.json'
+        if not file.is_file():
+            return 0
+        valid, today = [], dt.date.today()
+        try:
+            entries = json.loads(file.read_text())['exceptions']
+            if not isinstance(entries, list):
+                raise ValueError('exceptions must be an array')
+        except (ValueError, KeyError, TypeError) as exc:
+            self.add('EXC-INVALID', file.name, 1, f'Invalid exceptions JSON: {exc}; fix the exceptions file.')
+            return 0
+        for e in entries:
+            expiry, error = None, ''
+            try:
+                date_text = e.get('expires', '')
+                if not isinstance(date_text, str) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}', date_text):
+                    raise ValueError('expiry must be YYYY-MM-DD')
+                expiry = dt.date.fromisoformat(date_text)
+                if not all(e.get(k) for k in ('reason', 'approver', 'expires')) or expiry > today + dt.timedelta(days=90):
+                    error = 'Missing approval fields or expiry exceeds 90 days'
+                if not e.get('rule') or not (e.get('table') or e.get('path')):
+                    error = 'Exception needs a rule and table or path'
+            except (ValueError, TypeError, AttributeError):
+                error = 'Invalid exception entry or expiry'
+            if error:
+                self.add('EXC-INVALID', file.name, 1, error + '; supply a valid, bounded approval.')
+            if expiry and expiry < today:
+                self.add('EXC-EXPIRED', file.name, 1, f"Exception for {e.get('rule')} {e.get('table', e.get('path', ''))} expired {expiry}; renew approval or fix the finding.")
+            elif expiry and not error:
+                valid.append(e)
+        kept, excepted = [], 0
+        for f in self.findings:
+            if not f['rule'].startswith('EXC-') and any(e['rule'] == f['rule'] and
+                ((e.get('table') and e['table'] == f['table']) or
+                 (e.get('path') and fnmatch.fnmatchcase(f['file'], e['path']))) for e in valid):
+                excepted += 1
+            else:
+                kept.append(f)
+        self.findings = kept
+        return excepted
+
+    def scan(self):
+        files = []
+        for base, dirs, names in os.walk(self.root, followlinks=False):
+            dirs[:] = sorted(d for d in dirs if d not in SKIP and not (Path(base) / d).is_symlink())
+            for name in sorted(names):
+                p = Path(base) / name
+                if not p.is_symlink() and name not in LOCKFILES and not name.endswith('.min.js') and p.stat().st_size <= 1_000_000:
+                    files.append(p.relative_to(self.root))
+        for file in sorted(files):
+            exempt = test_path(file)
+            if file.suffix.lower() in {'.db', '.sqlite', '.sqlite3'}:
+                if not exempt:
+                    self.add('BLOB-2', file, 1, f'{file.name} database artifact; remove it and persist records in the shared database.')
+                continue
+            text = (self.root / file).read_text(encoding='utf-8', errors='replace')
+            self.dependencies(file, text)
+            if file.suffix == '.sql':
+                migration = '.down.' not in file.name.lower() and not file.name.lower().endswith('down.sql') and not any('sqlite' in part.lower() for part in file.parts)
+                for stmt, pos in split_parts(sql_clean(text)):
+                    line = line_at(text, pos)
+                    self.blob_table(stmt, file, line, text)
+                    if migration and not exempt:
+                        self.ddl(stmt, file, line)
+            if file.suffix in SOURCE:
+                self.source(file, text, exempt)
+        self.rls_findings()
+        excepted = self.exceptions()
+        findings = [{k: f[k] for k in ('rule', 'file', 'line', 'message')} for f in self.findings]
+        counts = {rule: sum(f['rule'] == rule for f in findings) for rule in RULES}
+        return dict(version=STD63_SCAN_VERSION, counts=counts, excepted=excepted, total=len(findings), findings=findings)
+
+
+def escape(value, prop=False):
+    value = str(value).replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
+    return value.replace(':', '%3A').replace(',', '%2C') if prop else value
+
+
+def report(result):
+    for f in result['findings'][:200]:
+        print(f"::warning file={escape(f['file'], True)},line={f['line']},title=STD-63 {f['rule']}::{escape(f['message'])}")
+    print(f"STD-63 {STD63_SCAN_VERSION}: {result['total']} warnings, {result['excepted']} excepted (warn-only).")
+    print(' '.join(f'{r}={n}' for r, n in result['counts'].items()))
+    print('Limitations: heuristic scan; no live mode; lockfiles not scanned; DO blocks best-effort.')
+    summary = os.environ.get('GITHUB_STEP_SUMMARY')
+    if summary:
+        def md(value):
+            return str(value).replace('&', '&amp;').replace('<', '&lt;').replace('|', '&#124;').replace('\n', ' ').replace('\r', ' ')
+        with open(summary, 'a', encoding='utf-8') as out:
+            out.write(f'\n# STD-63 checks (warn-only)\n\nVersion: {STD63_SCAN_VERSION}\n\n')
+            out.write('Warn-only (rollout phase 1, adopted Dec 4, 2026). This check never fails the build.\n\n')
+            out.write('| Rule | Count |\n| --- | ---: |\n')
+            for rule, count in result['counts'].items():
+                out.write(f'| {rule} | {count} |\n')
+            out.write(f"\nExcepted: {result['excepted']}  \nTotal: {result['total']}\n\n")
+            out.write('| Rule | File:line | Message |\n| --- | --- | --- |\n')
+            for f in result['findings'][:20]:
+                out.write(f"| {f['rule']} | {md(f['file'])}:{f['line']} | {md(f['message'])} |\n")
+            out.write('\nLimitations: heuristics; no live mode; lockfiles not scanned; DO-block parsing best-effort.\n')
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('repo_root', nargs='?', default='.')
+    parser.add_argument('--json', dest='json_path')
+    args = parser.parse_args(argv)
+    result = Scanner(args.repo_root).scan()
+    if args.json_path:
+        Path(args.json_path).write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')
+    report(result)
+    return 0
+
+
+def run(argv=None):
+    try:
+        main(argv)
+    except (Exception, SystemExit) as exc:
+        if not isinstance(exc, SystemExit) or exc.code:
+            print('::warning title=STD-63 scanner error::' + escape(str(exc)))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(run())
+
+STD63_SCANNER_EOF
