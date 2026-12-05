@@ -19,575 +19,402 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
       - name: Run STD-63 checks (warn-only)
-        env:
-          STD63_SOURCE: "open-scaffold-docs scripts/std63_scan.py v1.0.0 (self-contained; docs repo is private)"
         run: |
-          python3 - <<'STD63_SCANNER_EOF'
-#!/usr/bin/env python3
-"""STD-63 Production-Grade Data, open-scaffold-docs
-standards/decisions/std-63-production-grade-data.md.
-
-Warn-only, offline heuristics, not a PostgreSQL or source-language parser. No live
-mode (including snapshot age checks); lockfiles are not scanned. DO-block parsing
-is best-effort: only format() with quoted ARRAY/IN table lists is recognized.
-Dynamic SQL, source interpolation, complex DDL and dependency indirection can be
-missed. Filesystem database files are treated as committed candidates without git.
-"""
-import argparse
-import datetime as dt
-import fnmatch
-import json
-import os
-from pathlib import Path
-import re
-import sys
-
-STD63_SCAN_VERSION = "1.0.0"
-RULES = [f"{prefix}-{i}" for prefix in ("RLS", "BLOB") for i in range(1, 8)] + [
-    "EXC-EXPIRED", "EXC-INVALID"]
-SKIP = set(".git node_modules dist build out .next .vercel coverage target vendor "
-           ".venv venv __pycache__ Pods DerivedData".split())
-TEST = set("test tests __tests__ spec fixtures __fixtures__ e2e".split())
-LOCKFILES = set('package-lock.json npm-shrinkwrap.json yarn.lock pnpm-lock.yaml '
-                'bun.lock bun.lockb poetry.lock uv.lock Pipfile.lock Cargo.lock '
-                'Gemfile.lock composer.lock'.split())
-SOURCE = {".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".py"}
-TENANTS = "org_id tenant_id course_id club_id account_id workspace_id practice_id".split()
-IDENT = r'(?:"(?:[^"]|"")+"|[\w$]+)'
-NAME = IDENT + r'(?:\s*\.\s*' + IDENT + r')?'
-
-
-def matches(pattern, text):
-    return re.search(pattern, text, re.I | re.S)
-
-
-def canonical(name):
-    parts = re.split(r'\s*\.\s*', name.strip())
-    parts = [p.strip('"').replace('""', '"').lower() for p in parts]
-    return '.'.join(parts if len(parts) > 1 else ['public'] + parts)
-
-
-def test_path(path):
-    return bool(TEST.intersection(path.parts) or re.search(r'\.(test|spec)\.', path.name))
-
-
-def server_path(path):
-    parts = path.parts[:-1]
-    return 'scripts' not in parts and any(p in {'api', 'routes', 'server'} for p in parts)
-
-
-def line_at(text, offset):
-    return text.count('\n', 0, offset) + 1
-
-
-def sql_clean(text):
-    """Remove nested SQL comments, preserving offsets, newlines and literals."""
-    out, i = list(text), 0
-    while i < len(text):
-        if text.startswith('--', i) or text.startswith('/*', i):
-            start = i
-            if text.startswith('--', i):
-                end = text.find('\n', i)
-                i = len(text) if end < 0 else end
-            else:
-                i, depth = i + 2, 1
-                while i < len(text) and depth:
-                    if text.startswith('/*', i):
-                        depth, i = depth + 1, i + 2
-                    elif text.startswith('*/', i):
-                        depth, i = depth - 1, i + 2
-                    else:
-                        i += 1
-            for j in range(start, i):
-                if out[j] not in '\r\n':
-                    out[j] = ' '
-        else:
-            end = literal_end(text, i)
-            i = end if end is not None else i + 1
-    return ''.join(out)
-
-
-def literal_end(text, i):
-    if text[i] in "'\"":
-        quote, j = text[i], i + 1
-        while j < len(text):
-            if text[j] == quote:
-                if j + 1 < len(text) and text[j + 1] == quote:
-                    j += 2
-                    continue
-                return j + 1
-            if text[j] == '\\':
-                j += 1
-            j += 1
-        return len(text)
-    dollar = re.match(r'\$(?:[A-Za-z_]\w*)?\$', text[i:]) if text[i] == '$' else None
-    if dollar:
-        end = text.find(dollar[0], i + len(dollar[0]))
-        return len(text) if end < 0 else end + len(dollar[0])
-    return None
-
-
-def split_parts(text, delimiter=';', nested=False):
-    start, i, depth = 0, 0, 0
-    while i < len(text):
-        end = literal_end(text, i)
-        if end is not None:
-            i = end
-            continue
-        if text[i] == '(':
-            depth += 1
-        elif text[i] == ')':
-            depth -= 1
-        if text[i] == delimiter and (not nested or depth == 0):
-            if text[start:i].strip():
-                pos = start + len(text[start:i]) - len(text[start:i].lstrip())
-                yield text[pos:i].strip(), pos
-            start = i + 1
-        i += 1
-    if text[start:].strip():
-        pos = start + len(text[start:]) - len(text[start:].lstrip())
-        yield text[pos:].strip(), pos
-
-
-def parentheses(text, start):
-    depth, i = 1, start + 1
-    while i < len(text):
-        end = literal_end(text, i)
-        if end is not None:
-            i = end
-            continue
-        depth += (text[i] == '(') - (text[i] == ')')
-        if depth == 0:
-            return text[start + 1:i]
-        i += 1
-    return text[start + 1:]
-
-
-def table_info(stmt):
-    m = matches(r'^create\s+(?:(?:global|local)\s+)?(?:(temp(?:orary)?|unlogged)\s+)?'
-                r'table\s+(?:if\s+not\s+exists\s+)?(' + NAME + r')', stmt)
-    if not m:
-        return None
-    tail, cols = stmt[m.end():].strip(), {}
-    if tail.startswith('('):
-        for definition, _ in split_parts(parentheses(tail, 0), ',', True):
-            c = matches(r'^(' + IDENT + r')\s+([\w.]+)', definition)
-            if c and c[1].lower() not in {'constraint', 'primary', 'unique', 'foreign', 'check', 'exclude', 'like'}:
-                cols[c[1].strip('"').lower()] = c[2].lower()
-    return dict(name=canonical(m[2]), columns=cols, pk=bool(matches(r'\bprimary\s+key\b', tail)),
-                temp=bool(m[1]), partition=bool(matches(r'^partition\s+of\b', tail)),
-                parent=(canonical(p[1]) if (p := matches(r'^partition\s+of\s+(' + NAME + ')', tail)) else None),
-                derived=bool(matches(r'^\(\s*like\b|^as\s+(?:\(\s*)?select\b', tail)))
-
-
-def expressions(stmt):
-    result = []
-    for m in re.finditer(r'\b(?:using|with\s+check)\s*\(', stmt, re.I):
-        result.append(parentheses(stmt, m.end() - 1))
-    return result
-
-
-def roles(stmt):
-    m = matches(r'\bto\s+(.+?)(?=\busing\b|\bwith\s+check\b|$)', stmt)
-    return {p.strip().strip('"').lower() for p in m[1].split(',')} if m else {'public'}
-
-
-def source_literals(text):
-    # Skip source comments; preserve literal locations, including multiline strings.
-    pattern = r'//[^\n]*|/\*[\s\S]*?\*/|\#[^\n]*|(?P<q>\x27{3}|"{3}|\x27|"|`)(?:\\[\s\S]|(?!(?P=q))[\s\S])*?(?P=q)'
-    for m in re.finditer(pattern, text):
-        if m['q']:
-            size = len(m['q'])
-            yield m[0][size:-size], m.start() + size
-
-
-class Scanner:
-    def __init__(self, root):
-        self.root, self.findings, self.tables = Path(root), [], {}
-        self.enabled, self.forced, self.policies = set(), set(), {}
-        self.views, self.functions, self.grants = {}, {}, []
-        config = self.root / 'osl-data.json'
-        self.config = json.loads(config.read_text()) if config.is_file() else {}
-        self.exposed = set(self.config.get('exposed', ['public']))
-        self.tenants = set(self.config.get('tenantKeys', TENANTS))
-
-    def add(self, rule, file, line, message, table=None):
-        self.findings.append(dict(rule=rule, file=str(file), line=line, message=message, table=table))
-
-    def exposed_name(self, name):
-        return name.split('.')[0] in self.exposed
-
-    def blob_table(self, stmt, file, line, original=None):
-        t = table_info(stmt)
-        if not t:
-            return
-        name, cols = t['name'], t['columns']
-        short = name.split('.')[-1]
-        payload = any(k in {'data', 'blob', 'state', 'state_blob', 'snapshot', 'payload', 'dump'}
-                      and v in {'bytea', 'jsonb', 'json', 'text', 'blob'} for k, v in cols.items())
-        singleton = matches(r'\bcheck\s*\(\s*"?singleton"?\s*(?:\)|=\s*(?:true|1)\s*\))', stmt)
-        shape_a = len(cols) <= 4 and payload and (bool({'id', 'version', 'key'} & cols.keys()) or bool(singleton))
-        if not test_path(file) and not short.startswith('_snap_') and (shape_a or matches(r'(app_state|state_blob|snapshot|kv_store|kv|blob_store)$', short)):
-            self.add('BLOB-3', file, line, f'{name} resembles blob-state storage; use relational rows and columns.', name)
-        if original is not None and (short.startswith('_snap_') or '_snapshot' in short):
-            # Compare only actual comments, including multiline block interiors.
-            clean = sql_clean(original)
-            above = '\n'.join(''.join(c if c != d else ' ' for c, d in zip(a, b))
-                              for a, b in zip(original.splitlines()[max(0, line - 4):line - 1],
-                                              clean.splitlines()[max(0, line - 4):line - 1]))
-            comment = matches(r'drop', above)
-            if not comment:
-                self.add('BLOB-6', file, line, f'{name} snapshot has no nearby drop comment; document a drop date.', name)
-
-    def ddl(self, stmt, file, line):
-        loc = dict(file=file, line=line)
-        t = table_info(stmt)
-        if t:
-            name = t['name']
-            if name not in self.tables or not matches(r'\bif\s+not\s+exists\b', stmt):
-                self.tables[name] = dict(t, **loc)
-            return
-        if matches(r'^do\b', stmt):
-            if matches(r'\bformat\s*\(', stmt):
-                names = []
-                for m in re.finditer(r'\b(?:array\s*\[([^\]]*)\]|in\s*\(([^)]*)\))', stmt, re.I | re.S):
-                    names.extend(re.findall(r"'([^']+)'", m[1] or m[2]))
-                for name in names:
-                    name = canonical(name)
-                    if matches(r'enable\s+row\s+level\s+security', stmt):
-                        self.enabled.add(name)
-                    if matches(r'force\s+row\s+level\s+security', stmt):
-                        self.forced.add(name)
-            return
-        m = matches(r'^alter\s+table\s+(?:if\s+exists\s+)?(?:only\s+)?(' + NAME + r')\s+(.*)', stmt)
-        if m:
-            name, tail = canonical(m[1]), m[2]
-            for action in re.finditer(r'\b(enable|disable|force|no\s+force)\s+row\s+level\s+security', tail, re.I):
-                action = action[1].lower()
-                if action == 'disable':
-                    self.enabled.discard(name)
-                    self.forced.discard(name)
-                elif action == 'enable':
-                    self.enabled.add(name)
-                elif action == 'force':
-                    self.forced.add(name)
-                else:
-                    self.forced.discard(name)
-            if name in self.tables:
-                if matches(r'\badd\s+(?:constraint\s+' + IDENT + r'\s+)?primary\s+key\b', tail):
-                    self.tables[name]['pk'] = True
-                for col in re.finditer(r'\badd\s+(?:column\s+)?(?:if\s+not\s+exists\s+)?(' + IDENT + r')\s+(\w+)', tail, re.I):
-                    if col[1].lower() not in {'constraint', 'primary', 'unique', 'check', 'foreign'}:
-                        self.tables[name]['columns'][col[1].strip('"').lower()] = col[2].lower()
-            return
-        m = matches(r'^drop\s+table\s+(?:if\s+exists\s+)?(.*)', stmt)
-        if m:
-            for item, _ in split_parts(m[1], ',', True):
-                n = matches('^(' + NAME + ')', item)
-                if n:
-                    name = canonical(n[1])
-                    self.tables.pop(name, None)
-                    self.enabled.discard(name)
-                    self.forced.discard(name)
-                    self.policies = {k: v for k, v in self.policies.items() if k[0] != name}
-            return
-        m = matches(r'^(create|alter|drop)\s+policy\s+(?:if\s+exists\s+)?(' + IDENT + r')\s+on\s+(' + NAME + r')(.*)', stmt)
-        if m:
-            key = (canonical(m[3]), m[2].strip('"').lower())
-            if m[1].lower() == 'drop':
-                self.policies.pop(key, None)
-            else:
-                previous = self.policies.get(key, {})
-                tail = m[4]
-                self.policies[key] = dict(loc, table=key[0], name=key[1],
-                    roles=roles(tail) if matches(r'\bto\b', tail) or not previous else previous['roles'],
-                    expr=expressions(tail) or previous.get('expr', []))
-            return
-        m = matches(r'^create\s+(?:or\s+replace\s+)?view\s+(' + NAME + r')(.*)', stmt)
-        if m:
-            self.views[canonical(m[1])] = dict(loc, safe=bool(matches(r'\bwith\s*\([^)]*\bsecurity_invoker\s*=\s*(?:true|on)\b', m[2])))
-        m = matches(r'^alter\s+view\s+(' + NAME + r')\s+set\s*\((.*)', stmt)
-        if m and canonical(m[1]) in self.views:
-            self.views[canonical(m[1])]['safe'] = bool(matches(r'\bsecurity_invoker\s*=\s*(true|on)\b', m[2]))
-        m = matches(r'^create\s+(?:or\s+replace\s+)?function\s+(' + NAME + r')\s*\(', stmt)
-        if m:
-            signature = canonical(m[1]) + '(' + parentheses(stmt, m.end() - 1).lower() + ')'
-            # Dollar/single-quoted function bodies cannot supply function SET options.
-            header, i = [], m.end()
-            while i < len(stmt):
-                end = literal_end(stmt, i)
-                if end is not None:
-                    header.append(' ')
-                    i = end
-                else:
-                    header.append(stmt[i])
-                    i += 1
-            header = ''.join(header)
-            self.functions[signature] = dict(loc, definer=bool(matches(r'\bsecurity\s+definer\b', header)),
-                                             safe=bool(matches(r'\bset\s+search_path\b', header)))
-        m = matches(r'^drop\s+(view|function)\s+(?:if\s+exists\s+)?(' + NAME + ')', stmt)
-        if m:
-            collection = self.views if m[1].lower() == 'view' else self.functions
-            name = canonical(m[2])
-            for key in list(collection):
-                if key == name or key.startswith(name + '('):
-                    collection.pop(key)
-        if matches(r'^(?:grant\b|alter\s+default\s+privileges\b)', stmt) and matches(r'\bgrant\b', stmt):
-            target = matches(r'\bto\s+(.+?)(?:\s+with\s+grant\s+option)?$', stmt)
-            if not target or not ({'anon', 'authenticated', 'public'} & roles('TO ' + target[1])):
-                return
-            schemas, objects, targets = [], '', []
-            m = matches(r'\bin\s+schema\s+(.+?)(?=\s+(?:grant|to)\b)', stmt)
-            if m:
-                schemas = [s.strip().strip('"').lower() for s in m[1].split(',')]
-                objects = m[1]
-            elif matches(r'^alter\s+default', stmt):
-                schemas = list(self.exposed)  # No schema means defaults apply to all schemas.
-                objects = 'default privileges'
-            else:
-                if matches(r'\bon\s+(?:schema|database|type|language|tablespace|foreign|large|procedure|parameter)\b', stmt):
-                    return
-                m = matches(r'\bon\s+(?:(?:table|sequence|function)s?\s+)?(.+?)\s+to\b', stmt)
-                if m:
-                    objects = m[1]
-                    for obj, _ in split_parts(m[1], ',', True):
-                        n = matches('^(' + NAME + ')', obj)
-                        if n:
-                            schemas.append(canonical(n[1]).split('.')[0])
-                            if self.exposed_name(canonical(n[1])):
-                                targets.append(canonical(n[1]))
-            if self.exposed.intersection(schemas):
-                for target_name in targets or [None]:
-                    self.grants.append(dict(loc, table=target_name, message=f'Grant on {target_name or objects} to anon/authenticated/public in exposed schema; use restricted app roles.'))
-
-    def rls_findings(self):
-        def inherited(name, flags, seen=None):
-            seen = set() if seen is None else seen
-            if name in seen:
-                return False
-            seen.add(name)
-            parent = self.tables.get(name, {}).get('parent')
-            return name in flags or bool(parent and inherited(parent, flags, seen))
-        for name, t in self.tables.items():
-            if t['temp'] or not self.exposed_name(name):
-                continue
-            if not inherited(name, self.enabled):
-                self.add('RLS-1', t['file'], t['line'], f'{name} lacks RLS; ENABLE ROW LEVEL SECURITY.', name)
-            elif not inherited(name, self.forced) and not self.config.get('nonOwnerAppRoles', []):
-                self.add('RLS-2', t['file'], t['line'], f'{name} lacks FORCE RLS; FORCE ROW LEVEL SECURITY or document non-owner roles.', name)
-            if not t['pk'] and not t['partition'] and not t['derived']:
-                self.add('RLS-6', t['file'], t['line'], f'{name} has no primary key; add a PRIMARY KEY.', name)
-            tenant = bool(self.tenants & t['columns'].keys())
-            policies = [p for p in self.policies.values() if p['table'] == name]
-            # Partitions inherit parent policies for this static model.
-            if t['parent']:
-                policies += [p for p in self.policies.values() if p['table'] == t['parent']]
-            tenant_pattern = r'\b(?:current_setting|auth\s*\.\s*(?:uid|jwt))\s*\('
-            if self.tenants:
-                tenant_pattern += r'|\b(?:' + '|'.join(re.escape(k) for k in self.tenants) + r')\b'
-            if tenant and any(not matches(tenant_pattern, ' '.join(p['expr'])) for p in policies):
-                self.add('RLS-7', t['file'], t['line'], f'{name} has an unscoped tenant policy; reference tenant keys or auth claims.', name)
-        app_roles = {'anon', 'authenticated', 'public'} | set(self.config.get('appRoles', []))
-        for p in self.policies.values():
-            if p['roles'] & app_roles and any(matches(r"^\s*(?:true|1\s*=\s*1|'t'|'true')\s*$", e) for e in p['expr']):
-                self.add('RLS-3', p['file'], p['line'], f"{p['table']} policy {p['name']} allows all rows; add a scoped predicate.", p['table'])
-        for name, v in self.views.items():
-            if self.exposed_name(name) and not v['safe']:
-                self.add('RLS-5', v['file'], v['line'], f'{name} view bypasses caller RLS; SET (security_invoker = true).', name)
-        for name, f in self.functions.items():
-            if f['definer'] and not f['safe']:
-                self.add('RLS-5', f['file'], f['line'], f'{name} SECURITY DEFINER lacks SET search_path; pin a safe search_path.', name.split('(')[0])
-        for g in self.grants:
-            self.add('RLS-4', g['file'], g['line'], g['message'], g['table'])
-
-    def dependencies(self, file, text):
-        def prohibited(name):
-            return name in {'better-sqlite3', 'sqlite3', 'sql.js', 'libsql', 'nedb', 'lowdb', '@electric-sql/pglite'} or name.startswith('@libsql/') or 'sqlite-wasm' in name
-        def emit(name, offset):
-            self.add('BLOB-1', file, line_at(text, offset), f'{name} runtime database dependency; use the shared relational database.')
-        if file.name == 'package.json':
-            data = json.loads(text)
-            for section in ('dependencies', 'optionalDependencies', 'peerDependencies'):
-                marker = re.search(r'"' + section + r'"\s*:\s*\{', text)
-                for name in data.get(section, {}):
-                    if prohibited(name):
-                        m = re.search(re.escape(json.dumps(name)) + r'\s*:', text[marker.end():])
-                        emit(name, marker.end() + m.start())
-        elif re.fullmatch(r'requirements.*\.txt', file.name) or file.name == 'pyproject.toml':
-            section, runtime = '', file.name != 'pyproject.toml'
-            for m in re.finditer(r'^.*$', text, re.M):
-                s = m[0].split('#', 1)[0].strip()
-                if s.startswith('[') and not s.startswith('["'):
-                    section = s.strip('[]')
-                    runtime = section in {'project', 'project.optional-dependencies', 'tool.poetry.dependencies'} or section.startswith('tool.poetry.extras')
-                if not runtime or re.match(r'(?:requires-python|build-system|name|description|version)\s*=', s):
-                    continue
-                for dep in re.finditer(r'(?<![\w.-])(@[\w-]+/[\w.-]+|[\w]+(?:[.-][\w]+)*)(?![\w.-])', s.lower()):
-                    if prohibited(dep[1]):
-                        emit(dep[1], m.start())
-        elif file.name == 'Package.swift':
-            for m in re.finditer(r'SQLite\.swift|\bGRDB(?:\.swift)?\b', text, re.I):
-                emit(m[0], m.start())
-
-    def source(self, file, text, exempt):
-        if not exempt:
-            if file.suffix == '.py':
-                pattern = r'^[ \t]*(?:import\s+[^\n;]*\bsqlite3\b|from\s+sqlite3\b)'
-            else:
-                pattern = r'''(?:\bfrom\s*|\bimport\s*(?:\(\s*)?|\brequire\s*\(\s*)['"]node:sqlite['"]'''
-            for m in re.finditer(pattern, text, re.M):
-                self.add('BLOB-1', file, line_at(text, m.start()), 'sqlite3/node:sqlite import; use the shared relational database.')
-        if not exempt and file.suffix in {'.js', '.ts', '.mjs', '.cjs', '.py'} and re.search(r'create\s+table', text, re.I):
-            for literal, offset in source_literals(text):
-                if not re.search(r'create\s+table', literal, re.I):
-                    continue
-                for stmt, pos in split_parts(sql_clean(literal)):
-                    self.blob_table(stmt, file, line_at(text, offset + pos))
-        if exempt:
-            return
-        lines, last = text.splitlines(), -31
-        for i, line in enumerate(lines):
-            if not matches(r'\b(gzip\w*|gunzip\w*|deflate\w*|inflate\w*|brotli\w*|zlib)\b', line):
-                continue
-            window = '\n'.join(lines[max(0, i - 30):i + 31])
-            if i - last >= 30 and matches(r'\b(?:INSERT|UPSERT|UPDATE)\b|\.(?:upsert|put|upload)\(', window) and matches(r'(snapshot|state|db|blob)', window):
-                self.add('BLOB-4', file, i + 1, 'Compressed state near a database write; store relational rows instead of serialized blobs.')
-                last = i
-        if not server_path(file):
-            return
-        for i, line in enumerate(lines):
-            if (matches(r'\b(?:writeFile|writeFileSync|appendFile|appendFileSync)\s*\(', line) and matches(r'\.json|data/', '\n'.join(lines[i:i + 3]))) or matches(r'''(?:\bfrom\s*|\bimport\s*(?:\(\s*)?|\brequire\s*\(\s*)['"]lowdb(?:/[^'"]*)?['"]|\bJSONFile\s*\(''', line):
-                self.add('BLOB-5', file, i + 1, 'Server file/lowdb persistence; store application records in the shared database.')
-            m = re.match(r'(?:const|let|var)\s+(\w+)\s*=\s*(?:new\s+(?:Map|Set)\s*\(|\[\s*\]|\{\s*\})', line)
-            if m and matches(r'store|db|cache|sessions|records|users|bookings|orders|tenants', m[1]) and 'osl:cache rebuildable' not in '\n'.join(lines[max(0, i - 1):i + 1]):
-                name = re.escape(m[1])
-                if matches(r'\b' + name + r'\s*(?:\.\s*(?:set|push|add|delete)\s*\(|\[[^\]\n]*\]\s*=(?!=))', '\n'.join(lines[i + 1:])):
-                    self.add('BLOB-7', file, i + 1, f'{m[1]} is a mutable module store; persist records or mark a rebuildable cache.')
-
-    def exceptions(self):
-        file = self.root / 'osl-data-exceptions.json'
-        if not file.is_file():
-            return 0
-        valid, today = [], dt.date.today()
-        try:
-            entries = json.loads(file.read_text())['exceptions']
-            if not isinstance(entries, list):
-                raise ValueError('exceptions must be an array')
-        except (ValueError, KeyError, TypeError) as exc:
-            self.add('EXC-INVALID', file.name, 1, f'Invalid exceptions JSON: {exc}; fix the exceptions file.')
-            return 0
-        for e in entries:
-            expiry, error = None, ''
-            try:
-                date_text = e.get('expires', '')
-                if not isinstance(date_text, str) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}', date_text):
-                    raise ValueError('expiry must be YYYY-MM-DD')
-                expiry = dt.date.fromisoformat(date_text)
-                if not all(e.get(k) for k in ('reason', 'approver', 'expires')) or expiry > today + dt.timedelta(days=90):
-                    error = 'Missing approval fields or expiry exceeds 90 days'
-                if not e.get('rule') or not (e.get('table') or e.get('path')):
-                    error = 'Exception needs a rule and table or path'
-            except (ValueError, TypeError, AttributeError):
-                error = 'Invalid exception entry or expiry'
-            if error:
-                self.add('EXC-INVALID', file.name, 1, error + '; supply a valid, bounded approval.')
-            if expiry and expiry < today:
-                self.add('EXC-EXPIRED', file.name, 1, f"Exception for {e.get('rule')} {e.get('table', e.get('path', ''))} expired {expiry}; renew approval or fix the finding.")
-            elif expiry and not error:
-                valid.append(e)
-        kept, excepted = [], 0
-        for f in self.findings:
-            if not f['rule'].startswith('EXC-') and any(e['rule'] == f['rule'] and
-                ((e.get('table') and e['table'] == f['table']) or
-                 (e.get('path') and fnmatch.fnmatchcase(f['file'], e['path']))) for e in valid):
-                excepted += 1
-            else:
-                kept.append(f)
-        self.findings = kept
-        return excepted
-
-    def scan(self):
-        files = []
-        for base, dirs, names in os.walk(self.root, followlinks=False):
-            dirs[:] = sorted(d for d in dirs if d not in SKIP and not (Path(base) / d).is_symlink())
-            for name in sorted(names):
-                p = Path(base) / name
-                if not p.is_symlink() and name not in LOCKFILES and not name.endswith('.min.js') and p.stat().st_size <= 1_000_000:
-                    files.append(p.relative_to(self.root))
-        for file in sorted(files):
-            exempt = test_path(file)
-            if file.suffix.lower() in {'.db', '.sqlite', '.sqlite3'}:
-                if not exempt:
-                    self.add('BLOB-2', file, 1, f'{file.name} database artifact; remove it and persist records in the shared database.')
-                continue
-            text = (self.root / file).read_text(encoding='utf-8', errors='replace')
-            self.dependencies(file, text)
-            if file.suffix == '.sql':
-                migration = '.down.' not in file.name.lower() and not file.name.lower().endswith('down.sql') and not any('sqlite' in part.lower() for part in file.parts)
-                for stmt, pos in split_parts(sql_clean(text)):
-                    line = line_at(text, pos)
-                    self.blob_table(stmt, file, line, text)
-                    if migration and not exempt:
-                        self.ddl(stmt, file, line)
-            if file.suffix in SOURCE:
-                self.source(file, text, exempt)
-        self.rls_findings()
-        excepted = self.exceptions()
-        findings = [{k: f[k] for k in ('rule', 'file', 'line', 'message')} for f in self.findings]
-        counts = {rule: sum(f['rule'] == rule for f in findings) for rule in RULES}
-        return dict(version=STD63_SCAN_VERSION, counts=counts, excepted=excepted, total=len(findings), findings=findings)
-
-
-def escape(value, prop=False):
-    value = str(value).replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
-    return value.replace(':', '%3A').replace(',', '%2C') if prop else value
-
-
-def report(result):
-    for f in result['findings'][:200]:
-        print(f"::warning file={escape(f['file'], True)},line={f['line']},title=STD-63 {f['rule']}::{escape(f['message'])}")
-    print(f"STD-63 {STD63_SCAN_VERSION}: {result['total']} warnings, {result['excepted']} excepted (warn-only).")
-    print(' '.join(f'{r}={n}' for r, n in result['counts'].items()))
-    print('Limitations: heuristic scan; no live mode; lockfiles not scanned; DO blocks best-effort.')
-    summary = os.environ.get('GITHUB_STEP_SUMMARY')
-    if summary:
-        def md(value):
-            return str(value).replace('&', '&amp;').replace('<', '&lt;').replace('|', '&#124;').replace('\n', ' ').replace('\r', ' ')
-        with open(summary, 'a', encoding='utf-8') as out:
-            out.write(f'\n# STD-63 checks (warn-only)\n\nVersion: {STD63_SCAN_VERSION}\n\n')
-            out.write('Warn-only (rollout phase 1, adopted Dec 4, 2026). This check never fails the build.\n\n')
-            out.write('| Rule | Count |\n| --- | ---: |\n')
-            for rule, count in result['counts'].items():
-                out.write(f'| {rule} | {count} |\n')
-            out.write(f"\nExcepted: {result['excepted']}  \nTotal: {result['total']}\n\n")
-            out.write('| Rule | File:line | Message |\n| --- | --- | --- |\n')
-            for f in result['findings'][:20]:
-                out.write(f"| {f['rule']} | {md(f['file'])}:{f['line']} | {md(f['message'])} |\n")
-            out.write('\nLimitations: heuristics; no live mode; lockfiles not scanned; DO-block parsing best-effort.\n')
-
-
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('repo_root', nargs='?', default='.')
-    parser.add_argument('--json', dest='json_path')
-    args = parser.parse_args(argv)
-    result = Scanner(args.repo_root).scan()
-    if args.json_path:
-        Path(args.json_path).write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')
-    report(result)
-    return 0
-
-
-def run(argv=None):
-    try:
-        main(argv)
-    except (Exception, SystemExit) as exc:
-        if not isinstance(exc, SystemExit) or exc.code:
-            print('::warning title=STD-63 scanner error::' + escape(str(exc)))
-    return 0
-
-
-if __name__ == '__main__':
-    sys.exit(run())
-
-STD63_SCANNER_EOF
+          python3 -c "import base64,pathlib,sys; pathlib.Path('/tmp/std63_scan.py').write_bytes(base64.b64decode(sys.stdin.read()))" <<'STD63_B64'
+            IyEvdXNyL2Jpbi9lbnYgcHl0aG9uMwoiIiJTVEQtNjMgUHJvZHVjdGlvbi1HcmFkZSBEYXRhLCBvcGVuLXNjYWZmb2xkLWRvY3MK
+            c3RhbmRhcmRzL2RlY2lzaW9ucy9zdGQtNjMtcHJvZHVjdGlvbi1ncmFkZS1kYXRhLm1kLgoKV2Fybi1vbmx5LCBvZmZsaW5lIGhl
+            dXJpc3RpY3MsIG5vdCBhIFBvc3RncmVTUUwgb3Igc291cmNlLWxhbmd1YWdlIHBhcnNlci4gTm8gbGl2ZQptb2RlIChpbmNsdWRp
+            bmcgc25hcHNob3QgYWdlIGNoZWNrcyk7IGxvY2tmaWxlcyBhcmUgbm90IHNjYW5uZWQuIERPLWJsb2NrIHBhcnNpbmcKaXMgYmVz
+            dC1lZmZvcnQ6IG9ubHkgZm9ybWF0KCkgd2l0aCBxdW90ZWQgQVJSQVkvSU4gdGFibGUgbGlzdHMgaXMgcmVjb2duaXplZC4KRHlu
+            YW1pYyBTUUwsIHNvdXJjZSBpbnRlcnBvbGF0aW9uLCBjb21wbGV4IERETCBhbmQgZGVwZW5kZW5jeSBpbmRpcmVjdGlvbiBjYW4g
+            YmUKbWlzc2VkLiBGaWxlc3lzdGVtIGRhdGFiYXNlIGZpbGVzIGFyZSB0cmVhdGVkIGFzIGNvbW1pdHRlZCBjYW5kaWRhdGVzIHdp
+            dGhvdXQgZ2l0LgoiIiIKaW1wb3J0IGFyZ3BhcnNlCmltcG9ydCBkYXRldGltZSBhcyBkdAppbXBvcnQgZm5tYXRjaAppbXBvcnQg
+            anNvbgppbXBvcnQgb3MKZnJvbSBwYXRobGliIGltcG9ydCBQYXRoCmltcG9ydCByZQppbXBvcnQgc3lzCgpTVEQ2M19TQ0FOX1ZF
+            UlNJT04gPSAiMS4wLjAiClJVTEVTID0gW2Yie3ByZWZpeH0te2l9IiBmb3IgcHJlZml4IGluICgiUkxTIiwgIkJMT0IiKSBmb3Ig
+            aSBpbiByYW5nZSgxLCA4KV0gKyBbCiAgICAiRVhDLUVYUElSRUQiLCAiRVhDLUlOVkFMSUQiXQpTS0lQID0gc2V0KCIuZ2l0IG5v
+            ZGVfbW9kdWxlcyBkaXN0IGJ1aWxkIG91dCAubmV4dCAudmVyY2VsIGNvdmVyYWdlIHRhcmdldCB2ZW5kb3IgIgogICAgICAgICAg
+            ICIudmVudiB2ZW52IF9fcHljYWNoZV9fIFBvZHMgRGVyaXZlZERhdGEiLnNwbGl0KCkpClRFU1QgPSBzZXQoInRlc3QgdGVzdHMg
+            X190ZXN0c19fIHNwZWMgZml4dHVyZXMgX19maXh0dXJlc19fIGUyZSIuc3BsaXQoKSkKTE9DS0ZJTEVTID0gc2V0KCdwYWNrYWdl
+            LWxvY2suanNvbiBucG0tc2hyaW5rd3JhcC5qc29uIHlhcm4ubG9jayBwbnBtLWxvY2sueWFtbCAnCiAgICAgICAgICAgICAgICAn
+            YnVuLmxvY2sgYnVuLmxvY2tiIHBvZXRyeS5sb2NrIHV2LmxvY2sgUGlwZmlsZS5sb2NrIENhcmdvLmxvY2sgJwogICAgICAgICAg
+            ICAgICAgJ0dlbWZpbGUubG9jayBjb21wb3Nlci5sb2NrJy5zcGxpdCgpKQpTT1VSQ0UgPSB7Ii5qcyIsICIubWpzIiwgIi5janMi
+            LCAiLnRzIiwgIi50c3giLCAiLmpzeCIsICIucHkifQpURU5BTlRTID0gIm9yZ19pZCB0ZW5hbnRfaWQgY291cnNlX2lkIGNsdWJf
+            aWQgYWNjb3VudF9pZCB3b3Jrc3BhY2VfaWQgcHJhY3RpY2VfaWQiLnNwbGl0KCkKSURFTlQgPSByJyg/OiIoPzpbXiJdfCIiKSsi
+            fFtcdyRdKyknCk5BTUUgPSBJREVOVCArIHInKD86XHMqXC5ccyonICsgSURFTlQgKyByJyk/JwoKCmRlZiBtYXRjaGVzKHBhdHRl
+            cm4sIHRleHQpOgogICAgcmV0dXJuIHJlLnNlYXJjaChwYXR0ZXJuLCB0ZXh0LCByZS5JIHwgcmUuUykKCgpkZWYgY2Fub25pY2Fs
+            KG5hbWUpOgogICAgcGFydHMgPSByZS5zcGxpdChyJ1xzKlwuXHMqJywgbmFtZS5zdHJpcCgpKQogICAgcGFydHMgPSBbcC5zdHJp
+            cCgnIicpLnJlcGxhY2UoJyIiJywgJyInKS5sb3dlcigpIGZvciBwIGluIHBhcnRzXQogICAgcmV0dXJuICcuJy5qb2luKHBhcnRz
+            IGlmIGxlbihwYXJ0cykgPiAxIGVsc2UgWydwdWJsaWMnXSArIHBhcnRzKQoKCmRlZiB0ZXN0X3BhdGgocGF0aCk6CiAgICByZXR1
+            cm4gYm9vbChURVNULmludGVyc2VjdGlvbihwYXRoLnBhcnRzKSBvciByZS5zZWFyY2gocidcLih0ZXN0fHNwZWMpXC4nLCBwYXRo
+            Lm5hbWUpKQoKCmRlZiBzZXJ2ZXJfcGF0aChwYXRoKToKICAgIHBhcnRzID0gcGF0aC5wYXJ0c1s6LTFdCiAgICByZXR1cm4gJ3Nj
+            cmlwdHMnIG5vdCBpbiBwYXJ0cyBhbmQgYW55KHAgaW4geydhcGknLCAncm91dGVzJywgJ3NlcnZlcid9IGZvciBwIGluIHBhcnRz
+            KQoKCmRlZiBsaW5lX2F0KHRleHQsIG9mZnNldCk6CiAgICByZXR1cm4gdGV4dC5jb3VudCgnXG4nLCAwLCBvZmZzZXQpICsgMQoK
+            CmRlZiBzcWxfY2xlYW4odGV4dCk6CiAgICAiIiJSZW1vdmUgbmVzdGVkIFNRTCBjb21tZW50cywgcHJlc2VydmluZyBvZmZzZXRz
+            LCBuZXdsaW5lcyBhbmQgbGl0ZXJhbHMuIiIiCiAgICBvdXQsIGkgPSBsaXN0KHRleHQpLCAwCiAgICB3aGlsZSBpIDwgbGVuKHRl
+            eHQpOgogICAgICAgIGlmIHRleHQuc3RhcnRzd2l0aCgnLS0nLCBpKSBvciB0ZXh0LnN0YXJ0c3dpdGgoJy8qJywgaSk6CiAgICAg
+            ICAgICAgIHN0YXJ0ID0gaQogICAgICAgICAgICBpZiB0ZXh0LnN0YXJ0c3dpdGgoJy0tJywgaSk6CiAgICAgICAgICAgICAgICBl
+            bmQgPSB0ZXh0LmZpbmQoJ1xuJywgaSkKICAgICAgICAgICAgICAgIGkgPSBsZW4odGV4dCkgaWYgZW5kIDwgMCBlbHNlIGVuZAog
+            ICAgICAgICAgICBlbHNlOgogICAgICAgICAgICAgICAgaSwgZGVwdGggPSBpICsgMiwgMQogICAgICAgICAgICAgICAgd2hpbGUg
+            aSA8IGxlbih0ZXh0KSBhbmQgZGVwdGg6CiAgICAgICAgICAgICAgICAgICAgaWYgdGV4dC5zdGFydHN3aXRoKCcvKicsIGkpOgog
+            ICAgICAgICAgICAgICAgICAgICAgICBkZXB0aCwgaSA9IGRlcHRoICsgMSwgaSArIDIKICAgICAgICAgICAgICAgICAgICBlbGlm
+            IHRleHQuc3RhcnRzd2l0aCgnKi8nLCBpKToKICAgICAgICAgICAgICAgICAgICAgICAgZGVwdGgsIGkgPSBkZXB0aCAtIDEsIGkg
+            KyAyCiAgICAgICAgICAgICAgICAgICAgZWxzZToKICAgICAgICAgICAgICAgICAgICAgICAgaSArPSAxCiAgICAgICAgICAgIGZv
+            ciBqIGluIHJhbmdlKHN0YXJ0LCBpKToKICAgICAgICAgICAgICAgIGlmIG91dFtqXSBub3QgaW4gJ1xyXG4nOgogICAgICAgICAg
+            ICAgICAgICAgIG91dFtqXSA9ICcgJwogICAgICAgIGVsc2U6CiAgICAgICAgICAgIGVuZCA9IGxpdGVyYWxfZW5kKHRleHQsIGkp
+            CiAgICAgICAgICAgIGkgPSBlbmQgaWYgZW5kIGlzIG5vdCBOb25lIGVsc2UgaSArIDEKICAgIHJldHVybiAnJy5qb2luKG91dCkK
+            CgpkZWYgbGl0ZXJhbF9lbmQodGV4dCwgaSk6CiAgICBpZiB0ZXh0W2ldIGluICInXCIiOgogICAgICAgIHF1b3RlLCBqID0gdGV4
+            dFtpXSwgaSArIDEKICAgICAgICB3aGlsZSBqIDwgbGVuKHRleHQpOgogICAgICAgICAgICBpZiB0ZXh0W2pdID09IHF1b3RlOgog
+            ICAgICAgICAgICAgICAgaWYgaiArIDEgPCBsZW4odGV4dCkgYW5kIHRleHRbaiArIDFdID09IHF1b3RlOgogICAgICAgICAgICAg
+            ICAgICAgIGogKz0gMgogICAgICAgICAgICAgICAgICAgIGNvbnRpbnVlCiAgICAgICAgICAgICAgICByZXR1cm4gaiArIDEKICAg
+            ICAgICAgICAgaWYgdGV4dFtqXSA9PSAnXFwnOgogICAgICAgICAgICAgICAgaiArPSAxCiAgICAgICAgICAgIGogKz0gMQogICAg
+            ICAgIHJldHVybiBsZW4odGV4dCkKICAgIGRvbGxhciA9IHJlLm1hdGNoKHInXCQoPzpbQS1aYS16X11cdyopP1wkJywgdGV4dFtp
+            Ol0pIGlmIHRleHRbaV0gPT0gJyQnIGVsc2UgTm9uZQogICAgaWYgZG9sbGFyOgogICAgICAgIGVuZCA9IHRleHQuZmluZChkb2xs
+            YXJbMF0sIGkgKyBsZW4oZG9sbGFyWzBdKSkKICAgICAgICByZXR1cm4gbGVuKHRleHQpIGlmIGVuZCA8IDAgZWxzZSBlbmQgKyBs
+            ZW4oZG9sbGFyWzBdKQogICAgcmV0dXJuIE5vbmUKCgpkZWYgc3BsaXRfcGFydHModGV4dCwgZGVsaW1pdGVyPSc7JywgbmVzdGVk
+            PUZhbHNlKToKICAgIHN0YXJ0LCBpLCBkZXB0aCA9IDAsIDAsIDAKICAgIHdoaWxlIGkgPCBsZW4odGV4dCk6CiAgICAgICAgZW5k
+            ID0gbGl0ZXJhbF9lbmQodGV4dCwgaSkKICAgICAgICBpZiBlbmQgaXMgbm90IE5vbmU6CiAgICAgICAgICAgIGkgPSBlbmQKICAg
+            ICAgICAgICAgY29udGludWUKICAgICAgICBpZiB0ZXh0W2ldID09ICcoJzoKICAgICAgICAgICAgZGVwdGggKz0gMQogICAgICAg
+            IGVsaWYgdGV4dFtpXSA9PSAnKSc6CiAgICAgICAgICAgIGRlcHRoIC09IDEKICAgICAgICBpZiB0ZXh0W2ldID09IGRlbGltaXRl
+            ciBhbmQgKG5vdCBuZXN0ZWQgb3IgZGVwdGggPT0gMCk6CiAgICAgICAgICAgIGlmIHRleHRbc3RhcnQ6aV0uc3RyaXAoKToKICAg
+            ICAgICAgICAgICAgIHBvcyA9IHN0YXJ0ICsgbGVuKHRleHRbc3RhcnQ6aV0pIC0gbGVuKHRleHRbc3RhcnQ6aV0ubHN0cmlwKCkp
+            CiAgICAgICAgICAgICAgICB5aWVsZCB0ZXh0W3BvczppXS5zdHJpcCgpLCBwb3MKICAgICAgICAgICAgc3RhcnQgPSBpICsgMQog
+            ICAgICAgIGkgKz0gMQogICAgaWYgdGV4dFtzdGFydDpdLnN0cmlwKCk6CiAgICAgICAgcG9zID0gc3RhcnQgKyBsZW4odGV4dFtz
+            dGFydDpdKSAtIGxlbih0ZXh0W3N0YXJ0Ol0ubHN0cmlwKCkpCiAgICAgICAgeWllbGQgdGV4dFtwb3M6XS5zdHJpcCgpLCBwb3MK
+            CgpkZWYgcGFyZW50aGVzZXModGV4dCwgc3RhcnQpOgogICAgZGVwdGgsIGkgPSAxLCBzdGFydCArIDEKICAgIHdoaWxlIGkgPCBs
+            ZW4odGV4dCk6CiAgICAgICAgZW5kID0gbGl0ZXJhbF9lbmQodGV4dCwgaSkKICAgICAgICBpZiBlbmQgaXMgbm90IE5vbmU6CiAg
+            ICAgICAgICAgIGkgPSBlbmQKICAgICAgICAgICAgY29udGludWUKICAgICAgICBkZXB0aCArPSAodGV4dFtpXSA9PSAnKCcpIC0g
+            KHRleHRbaV0gPT0gJyknKQogICAgICAgIGlmIGRlcHRoID09IDA6CiAgICAgICAgICAgIHJldHVybiB0ZXh0W3N0YXJ0ICsgMTpp
+            XQogICAgICAgIGkgKz0gMQogICAgcmV0dXJuIHRleHRbc3RhcnQgKyAxOl0KCgpkZWYgdGFibGVfaW5mbyhzdG10KToKICAgIG0g
+            PSBtYXRjaGVzKHInXmNyZWF0ZVxzKyg/Oig/Omdsb2JhbHxsb2NhbClccyspPyg/Oih0ZW1wKD86b3JhcnkpP3x1bmxvZ2dlZClc
+            cyspPycKICAgICAgICAgICAgICAgIHIndGFibGVccysoPzppZlxzK25vdFxzK2V4aXN0c1xzKyk/KCcgKyBOQU1FICsgcicpJywg
+            c3RtdCkKICAgIGlmIG5vdCBtOgogICAgICAgIHJldHVybiBOb25lCiAgICB0YWlsLCBjb2xzID0gc3RtdFttLmVuZCgpOl0uc3Ry
+            aXAoKSwge30KICAgIGlmIHRhaWwuc3RhcnRzd2l0aCgnKCcpOgogICAgICAgIGZvciBkZWZpbml0aW9uLCBfIGluIHNwbGl0X3Bh
+            cnRzKHBhcmVudGhlc2VzKHRhaWwsIDApLCAnLCcsIFRydWUpOgogICAgICAgICAgICBjID0gbWF0Y2hlcyhyJ14oJyArIElERU5U
+            ICsgcicpXHMrKFtcdy5dKyknLCBkZWZpbml0aW9uKQogICAgICAgICAgICBpZiBjIGFuZCBjWzFdLmxvd2VyKCkgbm90IGluIHsn
+            Y29uc3RyYWludCcsICdwcmltYXJ5JywgJ3VuaXF1ZScsICdmb3JlaWduJywgJ2NoZWNrJywgJ2V4Y2x1ZGUnLCAnbGlrZSd9Ogog
+            ICAgICAgICAgICAgICAgY29sc1tjWzFdLnN0cmlwKCciJykubG93ZXIoKV0gPSBjWzJdLmxvd2VyKCkKICAgIHJldHVybiBkaWN0
+            KG5hbWU9Y2Fub25pY2FsKG1bMl0pLCBjb2x1bW5zPWNvbHMsIHBrPWJvb2wobWF0Y2hlcyhyJ1xicHJpbWFyeVxzK2tleVxiJywg
+            dGFpbCkpLAogICAgICAgICAgICAgICAgdGVtcD1ib29sKG1bMV0pLCBwYXJ0aXRpb249Ym9vbChtYXRjaGVzKHInXnBhcnRpdGlv
+            blxzK29mXGInLCB0YWlsKSksCiAgICAgICAgICAgICAgICBwYXJlbnQ9KGNhbm9uaWNhbChwWzFdKSBpZiAocCA6PSBtYXRjaGVz
+            KHInXnBhcnRpdGlvblxzK29mXHMrKCcgKyBOQU1FICsgJyknLCB0YWlsKSkgZWxzZSBOb25lKSwKICAgICAgICAgICAgICAgIGRl
+            cml2ZWQ9Ym9vbChtYXRjaGVzKHInXlwoXHMqbGlrZVxifF5hc1xzKyg/OlwoXHMqKT9zZWxlY3RcYicsIHRhaWwpKSkKCgpkZWYg
+            ZXhwcmVzc2lvbnMoc3RtdCk6CiAgICByZXN1bHQgPSBbXQogICAgZm9yIG0gaW4gcmUuZmluZGl0ZXIocidcYig/OnVzaW5nfHdp
+            dGhccytjaGVjaylccypcKCcsIHN0bXQsIHJlLkkpOgogICAgICAgIHJlc3VsdC5hcHBlbmQocGFyZW50aGVzZXMoc3RtdCwgbS5l
+            bmQoKSAtIDEpKQogICAgcmV0dXJuIHJlc3VsdAoKCmRlZiByb2xlcyhzdG10KToKICAgIG0gPSBtYXRjaGVzKHInXGJ0b1xzKygu
+            Kz8pKD89XGJ1c2luZ1xifFxid2l0aFxzK2NoZWNrXGJ8JCknLCBzdG10KQogICAgcmV0dXJuIHtwLnN0cmlwKCkuc3RyaXAoJyIn
+            KS5sb3dlcigpIGZvciBwIGluIG1bMV0uc3BsaXQoJywnKX0gaWYgbSBlbHNlIHsncHVibGljJ30KCgpkZWYgc291cmNlX2xpdGVy
+            YWxzKHRleHQpOgogICAgIyBTa2lwIHNvdXJjZSBjb21tZW50czsgcHJlc2VydmUgbGl0ZXJhbCBsb2NhdGlvbnMsIGluY2x1ZGlu
+            ZyBtdWx0aWxpbmUgc3RyaW5ncy4KICAgIHBhdHRlcm4gPSByJy8vW15cbl0qfC9cKltcc1xTXSo/XCovfFwjW15cbl0qfCg/UDxx
+            Plx4Mjd7M318InszfXxceDI3fCJ8YCkoPzpcXFtcc1xTXXwoPyEoP1A9cSkpW1xzXFNdKSo/KD9QPXEpJwogICAgZm9yIG0gaW4g
+            cmUuZmluZGl0ZXIocGF0dGVybiwgdGV4dCk6CiAgICAgICAgaWYgbVsncSddOgogICAgICAgICAgICBzaXplID0gbGVuKG1bJ3En
+            XSkKICAgICAgICAgICAgeWllbGQgbVswXVtzaXplOi1zaXplXSwgbS5zdGFydCgpICsgc2l6ZQoKCmNsYXNzIFNjYW5uZXI6CiAg
+            ICBkZWYgX19pbml0X18oc2VsZiwgcm9vdCk6CiAgICAgICAgc2VsZi5yb290LCBzZWxmLmZpbmRpbmdzLCBzZWxmLnRhYmxlcyA9
+            IFBhdGgocm9vdCksIFtdLCB7fQogICAgICAgIHNlbGYuZW5hYmxlZCwgc2VsZi5mb3JjZWQsIHNlbGYucG9saWNpZXMgPSBzZXQo
+            KSwgc2V0KCksIHt9CiAgICAgICAgc2VsZi52aWV3cywgc2VsZi5mdW5jdGlvbnMsIHNlbGYuZ3JhbnRzID0ge30sIHt9LCBbXQog
+            ICAgICAgIGNvbmZpZyA9IHNlbGYucm9vdCAvICdvc2wtZGF0YS5qc29uJwogICAgICAgIHNlbGYuY29uZmlnID0ganNvbi5sb2Fk
+            cyhjb25maWcucmVhZF90ZXh0KCkpIGlmIGNvbmZpZy5pc19maWxlKCkgZWxzZSB7fQogICAgICAgIHNlbGYuZXhwb3NlZCA9IHNl
+            dChzZWxmLmNvbmZpZy5nZXQoJ2V4cG9zZWQnLCBbJ3B1YmxpYyddKSkKICAgICAgICBzZWxmLnRlbmFudHMgPSBzZXQoc2VsZi5j
+            b25maWcuZ2V0KCd0ZW5hbnRLZXlzJywgVEVOQU5UUykpCgogICAgZGVmIGFkZChzZWxmLCBydWxlLCBmaWxlLCBsaW5lLCBtZXNz
+            YWdlLCB0YWJsZT1Ob25lKToKICAgICAgICBzZWxmLmZpbmRpbmdzLmFwcGVuZChkaWN0KHJ1bGU9cnVsZSwgZmlsZT1zdHIoZmls
+            ZSksIGxpbmU9bGluZSwgbWVzc2FnZT1tZXNzYWdlLCB0YWJsZT10YWJsZSkpCgogICAgZGVmIGV4cG9zZWRfbmFtZShzZWxmLCBu
+            YW1lKToKICAgICAgICByZXR1cm4gbmFtZS5zcGxpdCgnLicpWzBdIGluIHNlbGYuZXhwb3NlZAoKICAgIGRlZiBibG9iX3RhYmxl
+            KHNlbGYsIHN0bXQsIGZpbGUsIGxpbmUsIG9yaWdpbmFsPU5vbmUpOgogICAgICAgIHQgPSB0YWJsZV9pbmZvKHN0bXQpCiAgICAg
+            ICAgaWYgbm90IHQ6CiAgICAgICAgICAgIHJldHVybgogICAgICAgIG5hbWUsIGNvbHMgPSB0WyduYW1lJ10sIHRbJ2NvbHVtbnMn
+            XQogICAgICAgIHNob3J0ID0gbmFtZS5zcGxpdCgnLicpWy0xXQogICAgICAgIHBheWxvYWQgPSBhbnkoayBpbiB7J2RhdGEnLCAn
+            YmxvYicsICdzdGF0ZScsICdzdGF0ZV9ibG9iJywgJ3NuYXBzaG90JywgJ3BheWxvYWQnLCAnZHVtcCd9CiAgICAgICAgICAgICAg
+            ICAgICAgICBhbmQgdiBpbiB7J2J5dGVhJywgJ2pzb25iJywgJ2pzb24nLCAndGV4dCcsICdibG9iJ30gZm9yIGssIHYgaW4gY29s
+            cy5pdGVtcygpKQogICAgICAgIHNpbmdsZXRvbiA9IG1hdGNoZXMocidcYmNoZWNrXHMqXChccyoiP3NpbmdsZXRvbiI/XHMqKD86
+            XCl8PVxzKig/OnRydWV8MSlccypcKSknLCBzdG10KQogICAgICAgIHNoYXBlX2EgPSBsZW4oY29scykgPD0gNCBhbmQgcGF5bG9h
+            ZCBhbmQgKGJvb2woeydpZCcsICd2ZXJzaW9uJywgJ2tleSd9ICYgY29scy5rZXlzKCkpIG9yIGJvb2woc2luZ2xldG9uKSkKICAg
+            ICAgICBpZiBub3QgdGVzdF9wYXRoKGZpbGUpIGFuZCBub3Qgc2hvcnQuc3RhcnRzd2l0aCgnX3NuYXBfJykgYW5kIChzaGFwZV9h
+            IG9yIG1hdGNoZXMocicoYXBwX3N0YXRlfHN0YXRlX2Jsb2J8c25hcHNob3R8a3Zfc3RvcmV8a3Z8YmxvYl9zdG9yZSkkJywgc2hv
+            cnQpKToKICAgICAgICAgICAgc2VsZi5hZGQoJ0JMT0ItMycsIGZpbGUsIGxpbmUsIGYne25hbWV9IHJlc2VtYmxlcyBibG9iLXN0
+            YXRlIHN0b3JhZ2U7IHVzZSByZWxhdGlvbmFsIHJvd3MgYW5kIGNvbHVtbnMuJywgbmFtZSkKICAgICAgICBpZiBvcmlnaW5hbCBp
+            cyBub3QgTm9uZSBhbmQgKHNob3J0LnN0YXJ0c3dpdGgoJ19zbmFwXycpIG9yICdfc25hcHNob3QnIGluIHNob3J0KToKICAgICAg
+            ICAgICAgIyBDb21wYXJlIG9ubHkgYWN0dWFsIGNvbW1lbnRzLCBpbmNsdWRpbmcgbXVsdGlsaW5lIGJsb2NrIGludGVyaW9ycy4K
+            ICAgICAgICAgICAgY2xlYW4gPSBzcWxfY2xlYW4ob3JpZ2luYWwpCiAgICAgICAgICAgIGFib3ZlID0gJ1xuJy5qb2luKCcnLmpv
+            aW4oYyBpZiBjICE9IGQgZWxzZSAnICcgZm9yIGMsIGQgaW4gemlwKGEsIGIpKQogICAgICAgICAgICAgICAgICAgICAgICAgICAg
+            ICBmb3IgYSwgYiBpbiB6aXAob3JpZ2luYWwuc3BsaXRsaW5lcygpW21heCgwLCBsaW5lIC0gNCk6bGluZSAtIDFdLAogICAgICAg
+            ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgY2xlYW4uc3BsaXRsaW5lcygpW21heCgwLCBsaW5lIC0gNCk6
+            bGluZSAtIDFdKSkKICAgICAgICAgICAgY29tbWVudCA9IG1hdGNoZXMocidkcm9wJywgYWJvdmUpCiAgICAgICAgICAgIGlmIG5v
+            dCBjb21tZW50OgogICAgICAgICAgICAgICAgc2VsZi5hZGQoJ0JMT0ItNicsIGZpbGUsIGxpbmUsIGYne25hbWV9IHNuYXBzaG90
+            IGhhcyBubyBuZWFyYnkgZHJvcCBjb21tZW50OyBkb2N1bWVudCBhIGRyb3AgZGF0ZS4nLCBuYW1lKQoKICAgIGRlZiBkZGwoc2Vs
+            Ziwgc3RtdCwgZmlsZSwgbGluZSk6CiAgICAgICAgbG9jID0gZGljdChmaWxlPWZpbGUsIGxpbmU9bGluZSkKICAgICAgICB0ID0g
+            dGFibGVfaW5mbyhzdG10KQogICAgICAgIGlmIHQ6CiAgICAgICAgICAgIG5hbWUgPSB0WyduYW1lJ10KICAgICAgICAgICAgaWYg
+            bmFtZSBub3QgaW4gc2VsZi50YWJsZXMgb3Igbm90IG1hdGNoZXMocidcYmlmXHMrbm90XHMrZXhpc3RzXGInLCBzdG10KToKICAg
+            ICAgICAgICAgICAgIHNlbGYudGFibGVzW25hbWVdID0gZGljdCh0LCAqKmxvYykKICAgICAgICAgICAgcmV0dXJuCiAgICAgICAg
+            aWYgbWF0Y2hlcyhyJ15kb1xiJywgc3RtdCk6CiAgICAgICAgICAgIGlmIG1hdGNoZXMocidcYmZvcm1hdFxzKlwoJywgc3RtdCk6
+            CiAgICAgICAgICAgICAgICBuYW1lcyA9IFtdCiAgICAgICAgICAgICAgICBmb3IgbSBpbiByZS5maW5kaXRlcihyJ1xiKD86YXJy
+            YXlccypcWyhbXlxdXSopXF18aW5ccypcKChbXildKilcKSknLCBzdG10LCByZS5JIHwgcmUuUyk6CiAgICAgICAgICAgICAgICAg
+            ICAgbmFtZXMuZXh0ZW5kKHJlLmZpbmRhbGwociInKFteJ10rKSciLCBtWzFdIG9yIG1bMl0pKQogICAgICAgICAgICAgICAgZm9y
+            IG5hbWUgaW4gbmFtZXM6CiAgICAgICAgICAgICAgICAgICAgbmFtZSA9IGNhbm9uaWNhbChuYW1lKQogICAgICAgICAgICAgICAg
+            ICAgIGlmIG1hdGNoZXMocidlbmFibGVccytyb3dccytsZXZlbFxzK3NlY3VyaXR5Jywgc3RtdCk6CiAgICAgICAgICAgICAgICAg
+            ICAgICAgIHNlbGYuZW5hYmxlZC5hZGQobmFtZSkKICAgICAgICAgICAgICAgICAgICBpZiBtYXRjaGVzKHInZm9yY2Vccytyb3dc
+            cytsZXZlbFxzK3NlY3VyaXR5Jywgc3RtdCk6CiAgICAgICAgICAgICAgICAgICAgICAgIHNlbGYuZm9yY2VkLmFkZChuYW1lKQog
+            ICAgICAgICAgICByZXR1cm4KICAgICAgICBtID0gbWF0Y2hlcyhyJ15hbHRlclxzK3RhYmxlXHMrKD86aWZccytleGlzdHNccysp
+            Pyg/Om9ubHlccyspPygnICsgTkFNRSArIHInKVxzKyguKiknLCBzdG10KQogICAgICAgIGlmIG06CiAgICAgICAgICAgIG5hbWUs
+            IHRhaWwgPSBjYW5vbmljYWwobVsxXSksIG1bMl0KICAgICAgICAgICAgZm9yIGFjdGlvbiBpbiByZS5maW5kaXRlcihyJ1xiKGVu
+            YWJsZXxkaXNhYmxlfGZvcmNlfG5vXHMrZm9yY2UpXHMrcm93XHMrbGV2ZWxccytzZWN1cml0eScsIHRhaWwsIHJlLkkpOgogICAg
+            ICAgICAgICAgICAgYWN0aW9uID0gYWN0aW9uWzFdLmxvd2VyKCkKICAgICAgICAgICAgICAgIGlmIGFjdGlvbiA9PSAnZGlzYWJs
+            ZSc6CiAgICAgICAgICAgICAgICAgICAgc2VsZi5lbmFibGVkLmRpc2NhcmQobmFtZSkKICAgICAgICAgICAgICAgICAgICBzZWxm
+            LmZvcmNlZC5kaXNjYXJkKG5hbWUpCiAgICAgICAgICAgICAgICBlbGlmIGFjdGlvbiA9PSAnZW5hYmxlJzoKICAgICAgICAgICAg
+            ICAgICAgICBzZWxmLmVuYWJsZWQuYWRkKG5hbWUpCiAgICAgICAgICAgICAgICBlbGlmIGFjdGlvbiA9PSAnZm9yY2UnOgogICAg
+            ICAgICAgICAgICAgICAgIHNlbGYuZm9yY2VkLmFkZChuYW1lKQogICAgICAgICAgICAgICAgZWxzZToKICAgICAgICAgICAgICAg
+            ICAgICBzZWxmLmZvcmNlZC5kaXNjYXJkKG5hbWUpCiAgICAgICAgICAgIGlmIG5hbWUgaW4gc2VsZi50YWJsZXM6CiAgICAgICAg
+            ICAgICAgICBpZiBtYXRjaGVzKHInXGJhZGRccysoPzpjb25zdHJhaW50XHMrJyArIElERU5UICsgcidccyspP3ByaW1hcnlccytr
+            ZXlcYicsIHRhaWwpOgogICAgICAgICAgICAgICAgICAgIHNlbGYudGFibGVzW25hbWVdWydwayddID0gVHJ1ZQogICAgICAgICAg
+            ICAgICAgZm9yIGNvbCBpbiByZS5maW5kaXRlcihyJ1xiYWRkXHMrKD86Y29sdW1uXHMrKT8oPzppZlxzK25vdFxzK2V4aXN0c1xz
+            Kyk/KCcgKyBJREVOVCArIHInKVxzKyhcdyspJywgdGFpbCwgcmUuSSk6CiAgICAgICAgICAgICAgICAgICAgaWYgY29sWzFdLmxv
+            d2VyKCkgbm90IGluIHsnY29uc3RyYWludCcsICdwcmltYXJ5JywgJ3VuaXF1ZScsICdjaGVjaycsICdmb3JlaWduJ306CiAgICAg
+            ICAgICAgICAgICAgICAgICAgIHNlbGYudGFibGVzW25hbWVdWydjb2x1bW5zJ11bY29sWzFdLnN0cmlwKCciJykubG93ZXIoKV0g
+            PSBjb2xbMl0ubG93ZXIoKQogICAgICAgICAgICByZXR1cm4KICAgICAgICBtID0gbWF0Y2hlcyhyJ15kcm9wXHMrdGFibGVccyso
+            PzppZlxzK2V4aXN0c1xzKyk/KC4qKScsIHN0bXQpCiAgICAgICAgaWYgbToKICAgICAgICAgICAgZm9yIGl0ZW0sIF8gaW4gc3Bs
+            aXRfcGFydHMobVsxXSwgJywnLCBUcnVlKToKICAgICAgICAgICAgICAgIG4gPSBtYXRjaGVzKCdeKCcgKyBOQU1FICsgJyknLCBp
+            dGVtKQogICAgICAgICAgICAgICAgaWYgbjoKICAgICAgICAgICAgICAgICAgICBuYW1lID0gY2Fub25pY2FsKG5bMV0pCiAgICAg
+            ICAgICAgICAgICAgICAgc2VsZi50YWJsZXMucG9wKG5hbWUsIE5vbmUpCiAgICAgICAgICAgICAgICAgICAgc2VsZi5lbmFibGVk
+            LmRpc2NhcmQobmFtZSkKICAgICAgICAgICAgICAgICAgICBzZWxmLmZvcmNlZC5kaXNjYXJkKG5hbWUpCiAgICAgICAgICAgICAg
+            ICAgICAgc2VsZi5wb2xpY2llcyA9IHtrOiB2IGZvciBrLCB2IGluIHNlbGYucG9saWNpZXMuaXRlbXMoKSBpZiBrWzBdICE9IG5h
+            bWV9CiAgICAgICAgICAgIHJldHVybgogICAgICAgIG0gPSBtYXRjaGVzKHInXihjcmVhdGV8YWx0ZXJ8ZHJvcClccytwb2xpY3lc
+            cysoPzppZlxzK2V4aXN0c1xzKyk/KCcgKyBJREVOVCArIHInKVxzK29uXHMrKCcgKyBOQU1FICsgcicpKC4qKScsIHN0bXQpCiAg
+            ICAgICAgaWYgbToKICAgICAgICAgICAga2V5ID0gKGNhbm9uaWNhbChtWzNdKSwgbVsyXS5zdHJpcCgnIicpLmxvd2VyKCkpCiAg
+            ICAgICAgICAgIGlmIG1bMV0ubG93ZXIoKSA9PSAnZHJvcCc6CiAgICAgICAgICAgICAgICBzZWxmLnBvbGljaWVzLnBvcChrZXks
+            IE5vbmUpCiAgICAgICAgICAgIGVsc2U6CiAgICAgICAgICAgICAgICBwcmV2aW91cyA9IHNlbGYucG9saWNpZXMuZ2V0KGtleSwg
+            e30pCiAgICAgICAgICAgICAgICB0YWlsID0gbVs0XQogICAgICAgICAgICAgICAgc2VsZi5wb2xpY2llc1trZXldID0gZGljdChs
+            b2MsIHRhYmxlPWtleVswXSwgbmFtZT1rZXlbMV0sCiAgICAgICAgICAgICAgICAgICAgcm9sZXM9cm9sZXModGFpbCkgaWYgbWF0
+            Y2hlcyhyJ1xidG9cYicsIHRhaWwpIG9yIG5vdCBwcmV2aW91cyBlbHNlIHByZXZpb3VzWydyb2xlcyddLAogICAgICAgICAgICAg
+            ICAgICAgIGV4cHI9ZXhwcmVzc2lvbnModGFpbCkgb3IgcHJldmlvdXMuZ2V0KCdleHByJywgW10pKQogICAgICAgICAgICByZXR1
+            cm4KICAgICAgICBtID0gbWF0Y2hlcyhyJ15jcmVhdGVccysoPzpvclxzK3JlcGxhY2VccyspP3ZpZXdccysoJyArIE5BTUUgKyBy
+            JykoLiopJywgc3RtdCkKICAgICAgICBpZiBtOgogICAgICAgICAgICBzZWxmLnZpZXdzW2Nhbm9uaWNhbChtWzFdKV0gPSBkaWN0
+            KGxvYywgc2FmZT1ib29sKG1hdGNoZXMocidcYndpdGhccypcKFteKV0qXGJzZWN1cml0eV9pbnZva2VyXHMqPVxzKig/OnRydWV8
+            b24pXGInLCBtWzJdKSkpCiAgICAgICAgbSA9IG1hdGNoZXMocideYWx0ZXJccyt2aWV3XHMrKCcgKyBOQU1FICsgcicpXHMrc2V0
+            XHMqXCgoLiopJywgc3RtdCkKICAgICAgICBpZiBtIGFuZCBjYW5vbmljYWwobVsxXSkgaW4gc2VsZi52aWV3czoKICAgICAgICAg
+            ICAgc2VsZi52aWV3c1tjYW5vbmljYWwobVsxXSldWydzYWZlJ10gPSBib29sKG1hdGNoZXMocidcYnNlY3VyaXR5X2ludm9rZXJc
+            cyo9XHMqKHRydWV8b24pXGInLCBtWzJdKSkKICAgICAgICBtID0gbWF0Y2hlcyhyJ15jcmVhdGVccysoPzpvclxzK3JlcGxhY2Vc
+            cyspP2Z1bmN0aW9uXHMrKCcgKyBOQU1FICsgcicpXHMqXCgnLCBzdG10KQogICAgICAgIGlmIG06CiAgICAgICAgICAgIHNpZ25h
+            dHVyZSA9IGNhbm9uaWNhbChtWzFdKSArICcoJyArIHBhcmVudGhlc2VzKHN0bXQsIG0uZW5kKCkgLSAxKS5sb3dlcigpICsgJykn
+            CiAgICAgICAgICAgICMgRG9sbGFyL3NpbmdsZS1xdW90ZWQgZnVuY3Rpb24gYm9kaWVzIGNhbm5vdCBzdXBwbHkgZnVuY3Rpb24g
+            U0VUIG9wdGlvbnMuCiAgICAgICAgICAgIGhlYWRlciwgaSA9IFtdLCBtLmVuZCgpCiAgICAgICAgICAgIHdoaWxlIGkgPCBsZW4o
+            c3RtdCk6CiAgICAgICAgICAgICAgICBlbmQgPSBsaXRlcmFsX2VuZChzdG10LCBpKQogICAgICAgICAgICAgICAgaWYgZW5kIGlz
+            IG5vdCBOb25lOgogICAgICAgICAgICAgICAgICAgIGhlYWRlci5hcHBlbmQoJyAnKQogICAgICAgICAgICAgICAgICAgIGkgPSBl
+            bmQKICAgICAgICAgICAgICAgIGVsc2U6CiAgICAgICAgICAgICAgICAgICAgaGVhZGVyLmFwcGVuZChzdG10W2ldKQogICAgICAg
+            ICAgICAgICAgICAgIGkgKz0gMQogICAgICAgICAgICBoZWFkZXIgPSAnJy5qb2luKGhlYWRlcikKICAgICAgICAgICAgc2VsZi5m
+            dW5jdGlvbnNbc2lnbmF0dXJlXSA9IGRpY3QobG9jLCBkZWZpbmVyPWJvb2wobWF0Y2hlcyhyJ1xic2VjdXJpdHlccytkZWZpbmVy
+            XGInLCBoZWFkZXIpKSwKICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgc2FmZT1ib29sKG1hdGNo
+            ZXMocidcYnNldFxzK3NlYXJjaF9wYXRoXGInLCBoZWFkZXIpKSkKICAgICAgICBtID0gbWF0Y2hlcyhyJ15kcm9wXHMrKHZpZXd8
+            ZnVuY3Rpb24pXHMrKD86aWZccytleGlzdHNccyspPygnICsgTkFNRSArICcpJywgc3RtdCkKICAgICAgICBpZiBtOgogICAgICAg
+            ICAgICBjb2xsZWN0aW9uID0gc2VsZi52aWV3cyBpZiBtWzFdLmxvd2VyKCkgPT0gJ3ZpZXcnIGVsc2Ugc2VsZi5mdW5jdGlvbnMK
+            ICAgICAgICAgICAgbmFtZSA9IGNhbm9uaWNhbChtWzJdKQogICAgICAgICAgICBmb3Iga2V5IGluIGxpc3QoY29sbGVjdGlvbik6
+            CiAgICAgICAgICAgICAgICBpZiBrZXkgPT0gbmFtZSBvciBrZXkuc3RhcnRzd2l0aChuYW1lICsgJygnKToKICAgICAgICAgICAg
+            ICAgICAgICBjb2xsZWN0aW9uLnBvcChrZXkpCiAgICAgICAgaWYgbWF0Y2hlcyhyJ14oPzpncmFudFxifGFsdGVyXHMrZGVmYXVs
+            dFxzK3ByaXZpbGVnZXNcYiknLCBzdG10KSBhbmQgbWF0Y2hlcyhyJ1xiZ3JhbnRcYicsIHN0bXQpOgogICAgICAgICAgICB0YXJn
+            ZXQgPSBtYXRjaGVzKHInXGJ0b1xzKyguKz8pKD86XHMrd2l0aFxzK2dyYW50XHMrb3B0aW9uKT8kJywgc3RtdCkKICAgICAgICAg
+            ICAgaWYgbm90IHRhcmdldCBvciBub3QgKHsnYW5vbicsICdhdXRoZW50aWNhdGVkJywgJ3B1YmxpYyd9ICYgcm9sZXMoJ1RPICcg
+            KyB0YXJnZXRbMV0pKToKICAgICAgICAgICAgICAgIHJldHVybgogICAgICAgICAgICBzY2hlbWFzLCBvYmplY3RzLCB0YXJnZXRz
+            ID0gW10sICcnLCBbXQogICAgICAgICAgICBtID0gbWF0Y2hlcyhyJ1xiaW5ccytzY2hlbWFccysoLis/KSg/PVxzKyg/OmdyYW50
+            fHRvKVxiKScsIHN0bXQpCiAgICAgICAgICAgIGlmIG06CiAgICAgICAgICAgICAgICBzY2hlbWFzID0gW3Muc3RyaXAoKS5zdHJp
+            cCgnIicpLmxvd2VyKCkgZm9yIHMgaW4gbVsxXS5zcGxpdCgnLCcpXQogICAgICAgICAgICAgICAgb2JqZWN0cyA9IG1bMV0KICAg
+            ICAgICAgICAgZWxpZiBtYXRjaGVzKHInXmFsdGVyXHMrZGVmYXVsdCcsIHN0bXQpOgogICAgICAgICAgICAgICAgc2NoZW1hcyA9
+            IGxpc3Qoc2VsZi5leHBvc2VkKSAgIyBObyBzY2hlbWEgbWVhbnMgZGVmYXVsdHMgYXBwbHkgdG8gYWxsIHNjaGVtYXMuCiAgICAg
+            ICAgICAgICAgICBvYmplY3RzID0gJ2RlZmF1bHQgcHJpdmlsZWdlcycKICAgICAgICAgICAgZWxzZToKICAgICAgICAgICAgICAg
+            IGlmIG1hdGNoZXMocidcYm9uXHMrKD86c2NoZW1hfGRhdGFiYXNlfHR5cGV8bGFuZ3VhZ2V8dGFibGVzcGFjZXxmb3JlaWdufGxh
+            cmdlfHByb2NlZHVyZXxwYXJhbWV0ZXIpXGInLCBzdG10KToKICAgICAgICAgICAgICAgICAgICByZXR1cm4KICAgICAgICAgICAg
+            ICAgIG0gPSBtYXRjaGVzKHInXGJvblxzKyg/Oig/OnRhYmxlfHNlcXVlbmNlfGZ1bmN0aW9uKXM/XHMrKT8oLis/KVxzK3RvXGIn
+            LCBzdG10KQogICAgICAgICAgICAgICAgaWYgbToKICAgICAgICAgICAgICAgICAgICBvYmplY3RzID0gbVsxXQogICAgICAgICAg
+            ICAgICAgICAgIGZvciBvYmosIF8gaW4gc3BsaXRfcGFydHMobVsxXSwgJywnLCBUcnVlKToKICAgICAgICAgICAgICAgICAgICAg
+            ICAgbiA9IG1hdGNoZXMoJ14oJyArIE5BTUUgKyAnKScsIG9iaikKICAgICAgICAgICAgICAgICAgICAgICAgaWYgbjoKICAgICAg
+            ICAgICAgICAgICAgICAgICAgICAgIHNjaGVtYXMuYXBwZW5kKGNhbm9uaWNhbChuWzFdKS5zcGxpdCgnLicpWzBdKQogICAgICAg
+            ICAgICAgICAgICAgICAgICAgICAgaWYgc2VsZi5leHBvc2VkX25hbWUoY2Fub25pY2FsKG5bMV0pKToKICAgICAgICAgICAgICAg
+            ICAgICAgICAgICAgICAgICB0YXJnZXRzLmFwcGVuZChjYW5vbmljYWwoblsxXSkpCiAgICAgICAgICAgIGlmIHNlbGYuZXhwb3Nl
+            ZC5pbnRlcnNlY3Rpb24oc2NoZW1hcyk6CiAgICAgICAgICAgICAgICBmb3IgdGFyZ2V0X25hbWUgaW4gdGFyZ2V0cyBvciBbTm9u
+            ZV06CiAgICAgICAgICAgICAgICAgICAgc2VsZi5ncmFudHMuYXBwZW5kKGRpY3QobG9jLCB0YWJsZT10YXJnZXRfbmFtZSwgbWVz
+            c2FnZT1mJ0dyYW50IG9uIHt0YXJnZXRfbmFtZSBvciBvYmplY3RzfSB0byBhbm9uL2F1dGhlbnRpY2F0ZWQvcHVibGljIGluIGV4
+            cG9zZWQgc2NoZW1hOyB1c2UgcmVzdHJpY3RlZCBhcHAgcm9sZXMuJykpCgogICAgZGVmIHJsc19maW5kaW5ncyhzZWxmKToKICAg
+            ICAgICBkZWYgaW5oZXJpdGVkKG5hbWUsIGZsYWdzLCBzZWVuPU5vbmUpOgogICAgICAgICAgICBzZWVuID0gc2V0KCkgaWYgc2Vl
+            biBpcyBOb25lIGVsc2Ugc2VlbgogICAgICAgICAgICBpZiBuYW1lIGluIHNlZW46CiAgICAgICAgICAgICAgICByZXR1cm4gRmFs
+            c2UKICAgICAgICAgICAgc2Vlbi5hZGQobmFtZSkKICAgICAgICAgICAgcGFyZW50ID0gc2VsZi50YWJsZXMuZ2V0KG5hbWUsIHt9
+            KS5nZXQoJ3BhcmVudCcpCiAgICAgICAgICAgIHJldHVybiBuYW1lIGluIGZsYWdzIG9yIGJvb2wocGFyZW50IGFuZCBpbmhlcml0
+            ZWQocGFyZW50LCBmbGFncywgc2VlbikpCiAgICAgICAgZm9yIG5hbWUsIHQgaW4gc2VsZi50YWJsZXMuaXRlbXMoKToKICAgICAg
+            ICAgICAgaWYgdFsndGVtcCddIG9yIG5vdCBzZWxmLmV4cG9zZWRfbmFtZShuYW1lKToKICAgICAgICAgICAgICAgIGNvbnRpbnVl
+            CiAgICAgICAgICAgIGlmIG5vdCBpbmhlcml0ZWQobmFtZSwgc2VsZi5lbmFibGVkKToKICAgICAgICAgICAgICAgIHNlbGYuYWRk
+            KCdSTFMtMScsIHRbJ2ZpbGUnXSwgdFsnbGluZSddLCBmJ3tuYW1lfSBsYWNrcyBSTFM7IEVOQUJMRSBST1cgTEVWRUwgU0VDVVJJ
+            VFkuJywgbmFtZSkKICAgICAgICAgICAgZWxpZiBub3QgaW5oZXJpdGVkKG5hbWUsIHNlbGYuZm9yY2VkKSBhbmQgbm90IHNlbGYu
+            Y29uZmlnLmdldCgnbm9uT3duZXJBcHBSb2xlcycsIFtdKToKICAgICAgICAgICAgICAgIHNlbGYuYWRkKCdSTFMtMicsIHRbJ2Zp
+            bGUnXSwgdFsnbGluZSddLCBmJ3tuYW1lfSBsYWNrcyBGT1JDRSBSTFM7IEZPUkNFIFJPVyBMRVZFTCBTRUNVUklUWSBvciBkb2N1
+            bWVudCBub24tb3duZXIgcm9sZXMuJywgbmFtZSkKICAgICAgICAgICAgaWYgbm90IHRbJ3BrJ10gYW5kIG5vdCB0WydwYXJ0aXRp
+            b24nXSBhbmQgbm90IHRbJ2Rlcml2ZWQnXToKICAgICAgICAgICAgICAgIHNlbGYuYWRkKCdSTFMtNicsIHRbJ2ZpbGUnXSwgdFsn
+            bGluZSddLCBmJ3tuYW1lfSBoYXMgbm8gcHJpbWFyeSBrZXk7IGFkZCBhIFBSSU1BUlkgS0VZLicsIG5hbWUpCiAgICAgICAgICAg
+            IHRlbmFudCA9IGJvb2woc2VsZi50ZW5hbnRzICYgdFsnY29sdW1ucyddLmtleXMoKSkKICAgICAgICAgICAgcG9saWNpZXMgPSBb
+            cCBmb3IgcCBpbiBzZWxmLnBvbGljaWVzLnZhbHVlcygpIGlmIHBbJ3RhYmxlJ10gPT0gbmFtZV0KICAgICAgICAgICAgIyBQYXJ0
+            aXRpb25zIGluaGVyaXQgcGFyZW50IHBvbGljaWVzIGZvciB0aGlzIHN0YXRpYyBtb2RlbC4KICAgICAgICAgICAgaWYgdFsncGFy
+            ZW50J106CiAgICAgICAgICAgICAgICBwb2xpY2llcyArPSBbcCBmb3IgcCBpbiBzZWxmLnBvbGljaWVzLnZhbHVlcygpIGlmIHBb
+            J3RhYmxlJ10gPT0gdFsncGFyZW50J11dCiAgICAgICAgICAgIHRlbmFudF9wYXR0ZXJuID0gcidcYig/OmN1cnJlbnRfc2V0dGlu
+            Z3xhdXRoXHMqXC5ccyooPzp1aWR8and0KSlccypcKCcKICAgICAgICAgICAgaWYgc2VsZi50ZW5hbnRzOgogICAgICAgICAgICAg
+            ICAgdGVuYW50X3BhdHRlcm4gKz0gcid8XGIoPzonICsgJ3wnLmpvaW4ocmUuZXNjYXBlKGspIGZvciBrIGluIHNlbGYudGVuYW50
+            cykgKyByJylcYicKICAgICAgICAgICAgaWYgdGVuYW50IGFuZCBhbnkobm90IG1hdGNoZXModGVuYW50X3BhdHRlcm4sICcgJy5q
+            b2luKHBbJ2V4cHInXSkpIGZvciBwIGluIHBvbGljaWVzKToKICAgICAgICAgICAgICAgIHNlbGYuYWRkKCdSTFMtNycsIHRbJ2Zp
+            bGUnXSwgdFsnbGluZSddLCBmJ3tuYW1lfSBoYXMgYW4gdW5zY29wZWQgdGVuYW50IHBvbGljeTsgcmVmZXJlbmNlIHRlbmFudCBr
+            ZXlzIG9yIGF1dGggY2xhaW1zLicsIG5hbWUpCiAgICAgICAgYXBwX3JvbGVzID0geydhbm9uJywgJ2F1dGhlbnRpY2F0ZWQnLCAn
+            cHVibGljJ30gfCBzZXQoc2VsZi5jb25maWcuZ2V0KCdhcHBSb2xlcycsIFtdKSkKICAgICAgICBmb3IgcCBpbiBzZWxmLnBvbGlj
+            aWVzLnZhbHVlcygpOgogICAgICAgICAgICBpZiBwWydyb2xlcyddICYgYXBwX3JvbGVzIGFuZCBhbnkobWF0Y2hlcyhyIl5ccyoo
+            Pzp0cnVlfDFccyo9XHMqMXwndCd8J3RydWUnKVxzKiQiLCBlKSBmb3IgZSBpbiBwWydleHByJ10pOgogICAgICAgICAgICAgICAg
+            c2VsZi5hZGQoJ1JMUy0zJywgcFsnZmlsZSddLCBwWydsaW5lJ10sIGYie3BbJ3RhYmxlJ119IHBvbGljeSB7cFsnbmFtZSddfSBh
+            bGxvd3MgYWxsIHJvd3M7IGFkZCBhIHNjb3BlZCBwcmVkaWNhdGUuIiwgcFsndGFibGUnXSkKICAgICAgICBmb3IgbmFtZSwgdiBp
+            biBzZWxmLnZpZXdzLml0ZW1zKCk6CiAgICAgICAgICAgIGlmIHNlbGYuZXhwb3NlZF9uYW1lKG5hbWUpIGFuZCBub3Qgdlsnc2Fm
+            ZSddOgogICAgICAgICAgICAgICAgc2VsZi5hZGQoJ1JMUy01JywgdlsnZmlsZSddLCB2WydsaW5lJ10sIGYne25hbWV9IHZpZXcg
+            YnlwYXNzZXMgY2FsbGVyIFJMUzsgU0VUIChzZWN1cml0eV9pbnZva2VyID0gdHJ1ZSkuJywgbmFtZSkKICAgICAgICBmb3IgbmFt
+            ZSwgZiBpbiBzZWxmLmZ1bmN0aW9ucy5pdGVtcygpOgogICAgICAgICAgICBpZiBmWydkZWZpbmVyJ10gYW5kIG5vdCBmWydzYWZl
+            J106CiAgICAgICAgICAgICAgICBzZWxmLmFkZCgnUkxTLTUnLCBmWydmaWxlJ10sIGZbJ2xpbmUnXSwgZid7bmFtZX0gU0VDVVJJ
+            VFkgREVGSU5FUiBsYWNrcyBTRVQgc2VhcmNoX3BhdGg7IHBpbiBhIHNhZmUgc2VhcmNoX3BhdGguJywgbmFtZS5zcGxpdCgnKCcp
+            WzBdKQogICAgICAgIGZvciBnIGluIHNlbGYuZ3JhbnRzOgogICAgICAgICAgICBzZWxmLmFkZCgnUkxTLTQnLCBnWydmaWxlJ10s
+            IGdbJ2xpbmUnXSwgZ1snbWVzc2FnZSddLCBnWyd0YWJsZSddKQoKICAgIGRlZiBkZXBlbmRlbmNpZXMoc2VsZiwgZmlsZSwgdGV4
+            dCk6CiAgICAgICAgZGVmIHByb2hpYml0ZWQobmFtZSk6CiAgICAgICAgICAgIHJldHVybiBuYW1lIGluIHsnYmV0dGVyLXNxbGl0
+            ZTMnLCAnc3FsaXRlMycsICdzcWwuanMnLCAnbGlic3FsJywgJ25lZGInLCAnbG93ZGInLCAnQGVsZWN0cmljLXNxbC9wZ2xpdGUn
+            fSBvciBuYW1lLnN0YXJ0c3dpdGgoJ0BsaWJzcWwvJykgb3IgJ3NxbGl0ZS13YXNtJyBpbiBuYW1lCiAgICAgICAgZGVmIGVtaXQo
+            bmFtZSwgb2Zmc2V0KToKICAgICAgICAgICAgc2VsZi5hZGQoJ0JMT0ItMScsIGZpbGUsIGxpbmVfYXQodGV4dCwgb2Zmc2V0KSwg
+            Zid7bmFtZX0gcnVudGltZSBkYXRhYmFzZSBkZXBlbmRlbmN5OyB1c2UgdGhlIHNoYXJlZCByZWxhdGlvbmFsIGRhdGFiYXNlLicp
+            CiAgICAgICAgaWYgZmlsZS5uYW1lID09ICdwYWNrYWdlLmpzb24nOgogICAgICAgICAgICBkYXRhID0ganNvbi5sb2Fkcyh0ZXh0
+            KQogICAgICAgICAgICBmb3Igc2VjdGlvbiBpbiAoJ2RlcGVuZGVuY2llcycsICdvcHRpb25hbERlcGVuZGVuY2llcycsICdwZWVy
+            RGVwZW5kZW5jaWVzJyk6CiAgICAgICAgICAgICAgICBtYXJrZXIgPSByZS5zZWFyY2gociciJyArIHNlY3Rpb24gKyByJyJccyo6
+            XHMqXHsnLCB0ZXh0KQogICAgICAgICAgICAgICAgZm9yIG5hbWUgaW4gZGF0YS5nZXQoc2VjdGlvbiwge30pOgogICAgICAgICAg
+            ICAgICAgICAgIGlmIHByb2hpYml0ZWQobmFtZSk6CiAgICAgICAgICAgICAgICAgICAgICAgIG0gPSByZS5zZWFyY2gocmUuZXNj
+            YXBlKGpzb24uZHVtcHMobmFtZSkpICsgcidccyo6JywgdGV4dFttYXJrZXIuZW5kKCk6XSkKICAgICAgICAgICAgICAgICAgICAg
+            ICAgZW1pdChuYW1lLCBtYXJrZXIuZW5kKCkgKyBtLnN0YXJ0KCkpCiAgICAgICAgZWxpZiByZS5mdWxsbWF0Y2gocidyZXF1aXJl
+            bWVudHMuKlwudHh0JywgZmlsZS5uYW1lKSBvciBmaWxlLm5hbWUgPT0gJ3B5cHJvamVjdC50b21sJzoKICAgICAgICAgICAgc2Vj
+            dGlvbiwgcnVudGltZSA9ICcnLCBmaWxlLm5hbWUgIT0gJ3B5cHJvamVjdC50b21sJwogICAgICAgICAgICBmb3IgbSBpbiByZS5m
+            aW5kaXRlcihyJ14uKiQnLCB0ZXh0LCByZS5NKToKICAgICAgICAgICAgICAgIHMgPSBtWzBdLnNwbGl0KCcjJywgMSlbMF0uc3Ry
+            aXAoKQogICAgICAgICAgICAgICAgaWYgcy5zdGFydHN3aXRoKCdbJykgYW5kIG5vdCBzLnN0YXJ0c3dpdGgoJ1siJyk6CiAgICAg
+            ICAgICAgICAgICAgICAgc2VjdGlvbiA9IHMuc3RyaXAoJ1tdJykKICAgICAgICAgICAgICAgICAgICBydW50aW1lID0gc2VjdGlv
+            biBpbiB7J3Byb2plY3QnLCAncHJvamVjdC5vcHRpb25hbC1kZXBlbmRlbmNpZXMnLCAndG9vbC5wb2V0cnkuZGVwZW5kZW5jaWVz
+            J30gb3Igc2VjdGlvbi5zdGFydHN3aXRoKCd0b29sLnBvZXRyeS5leHRyYXMnKQogICAgICAgICAgICAgICAgaWYgbm90IHJ1bnRp
+            bWUgb3IgcmUubWF0Y2gocicoPzpyZXF1aXJlcy1weXRob258YnVpbGQtc3lzdGVtfG5hbWV8ZGVzY3JpcHRpb258dmVyc2lvbilc
+            cyo9Jywgcyk6CiAgICAgICAgICAgICAgICAgICAgY29udGludWUKICAgICAgICAgICAgICAgIGZvciBkZXAgaW4gcmUuZmluZGl0
+            ZXIocicoPzwhW1x3Li1dKShAW1x3LV0rL1tcdy4tXSt8W1x3XSsoPzpbLi1dW1x3XSspKikoPyFbXHcuLV0pJywgcy5sb3dlcigp
+            KToKICAgICAgICAgICAgICAgICAgICBpZiBwcm9oaWJpdGVkKGRlcFsxXSk6CiAgICAgICAgICAgICAgICAgICAgICAgIGVtaXQo
+            ZGVwWzFdLCBtLnN0YXJ0KCkpCiAgICAgICAgZWxpZiBmaWxlLm5hbWUgPT0gJ1BhY2thZ2Uuc3dpZnQnOgogICAgICAgICAgICBm
+            b3IgbSBpbiByZS5maW5kaXRlcihyJ1NRTGl0ZVwuc3dpZnR8XGJHUkRCKD86XC5zd2lmdCk/XGInLCB0ZXh0LCByZS5JKToKICAg
+            ICAgICAgICAgICAgIGVtaXQobVswXSwgbS5zdGFydCgpKQoKICAgIGRlZiBzb3VyY2Uoc2VsZiwgZmlsZSwgdGV4dCwgZXhlbXB0
+            KToKICAgICAgICBpZiBub3QgZXhlbXB0OgogICAgICAgICAgICBpZiBmaWxlLnN1ZmZpeCA9PSAnLnB5JzoKICAgICAgICAgICAg
+            ICAgIHBhdHRlcm4gPSByJ15bIFx0XSooPzppbXBvcnRccytbXlxuO10qXGJzcWxpdGUzXGJ8ZnJvbVxzK3NxbGl0ZTNcYiknCiAg
+            ICAgICAgICAgIGVsc2U6CiAgICAgICAgICAgICAgICBwYXR0ZXJuID0gcicnJyg/OlxiZnJvbVxzKnxcYmltcG9ydFxzKig/Olwo
+            XHMqKT98XGJyZXF1aXJlXHMqXChccyopWyciXW5vZGU6c3FsaXRlWyciXScnJwogICAgICAgICAgICBmb3IgbSBpbiByZS5maW5k
+            aXRlcihwYXR0ZXJuLCB0ZXh0LCByZS5NKToKICAgICAgICAgICAgICAgIHNlbGYuYWRkKCdCTE9CLTEnLCBmaWxlLCBsaW5lX2F0
+            KHRleHQsIG0uc3RhcnQoKSksICdzcWxpdGUzL25vZGU6c3FsaXRlIGltcG9ydDsgdXNlIHRoZSBzaGFyZWQgcmVsYXRpb25hbCBk
+            YXRhYmFzZS4nKQogICAgICAgIGlmIG5vdCBleGVtcHQgYW5kIGZpbGUuc3VmZml4IGluIHsnLmpzJywgJy50cycsICcubWpzJywg
+            Jy5janMnLCAnLnB5J30gYW5kIHJlLnNlYXJjaChyJ2NyZWF0ZVxzK3RhYmxlJywgdGV4dCwgcmUuSSk6CiAgICAgICAgICAgIGZv
+            ciBsaXRlcmFsLCBvZmZzZXQgaW4gc291cmNlX2xpdGVyYWxzKHRleHQpOgogICAgICAgICAgICAgICAgaWYgbm90IHJlLnNlYXJj
+            aChyJ2NyZWF0ZVxzK3RhYmxlJywgbGl0ZXJhbCwgcmUuSSk6CiAgICAgICAgICAgICAgICAgICAgY29udGludWUKICAgICAgICAg
+            ICAgICAgIGZvciBzdG10LCBwb3MgaW4gc3BsaXRfcGFydHMoc3FsX2NsZWFuKGxpdGVyYWwpKToKICAgICAgICAgICAgICAgICAg
+            ICBzZWxmLmJsb2JfdGFibGUoc3RtdCwgZmlsZSwgbGluZV9hdCh0ZXh0LCBvZmZzZXQgKyBwb3MpKQogICAgICAgIGlmIGV4ZW1w
+            dDoKICAgICAgICAgICAgcmV0dXJuCiAgICAgICAgbGluZXMsIGxhc3QgPSB0ZXh0LnNwbGl0bGluZXMoKSwgLTMxCiAgICAgICAg
+            Zm9yIGksIGxpbmUgaW4gZW51bWVyYXRlKGxpbmVzKToKICAgICAgICAgICAgaWYgbm90IG1hdGNoZXMocidcYihnemlwXHcqfGd1
+            bnppcFx3KnxkZWZsYXRlXHcqfGluZmxhdGVcdyp8YnJvdGxpXHcqfHpsaWIpXGInLCBsaW5lKToKICAgICAgICAgICAgICAgIGNv
+            bnRpbnVlCiAgICAgICAgICAgIHdpbmRvdyA9ICdcbicuam9pbihsaW5lc1ttYXgoMCwgaSAtIDMwKTppICsgMzFdKQogICAgICAg
+            ICAgICBpZiBpIC0gbGFzdCA+PSAzMCBhbmQgbWF0Y2hlcyhyJ1xiKD86SU5TRVJUfFVQU0VSVHxVUERBVEUpXGJ8XC4oPzp1cHNl
+            cnR8cHV0fHVwbG9hZClcKCcsIHdpbmRvdykgYW5kIG1hdGNoZXMocicoc25hcHNob3R8c3RhdGV8ZGJ8YmxvYiknLCB3aW5kb3cp
+            OgogICAgICAgICAgICAgICAgc2VsZi5hZGQoJ0JMT0ItNCcsIGZpbGUsIGkgKyAxLCAnQ29tcHJlc3NlZCBzdGF0ZSBuZWFyIGEg
+            ZGF0YWJhc2Ugd3JpdGU7IHN0b3JlIHJlbGF0aW9uYWwgcm93cyBpbnN0ZWFkIG9mIHNlcmlhbGl6ZWQgYmxvYnMuJykKICAgICAg
+            ICAgICAgICAgIGxhc3QgPSBpCiAgICAgICAgaWYgbm90IHNlcnZlcl9wYXRoKGZpbGUpOgogICAgICAgICAgICByZXR1cm4KICAg
+            ICAgICBmb3IgaSwgbGluZSBpbiBlbnVtZXJhdGUobGluZXMpOgogICAgICAgICAgICBpZiAobWF0Y2hlcyhyJ1xiKD86d3JpdGVG
+            aWxlfHdyaXRlRmlsZVN5bmN8YXBwZW5kRmlsZXxhcHBlbmRGaWxlU3luYylccypcKCcsIGxpbmUpIGFuZCBtYXRjaGVzKHInXC5q
+            c29ufGRhdGEvJywgJ1xuJy5qb2luKGxpbmVzW2k6aSArIDNdKSkpIG9yIG1hdGNoZXMocicnJyg/OlxiZnJvbVxzKnxcYmltcG9y
+            dFxzKig/OlwoXHMqKT98XGJyZXF1aXJlXHMqXChccyopWyciXWxvd2RiKD86L1teJyJdKik/WyciXXxcYkpTT05GaWxlXHMqXCgn
+            JycsIGxpbmUpOgogICAgICAgICAgICAgICAgc2VsZi5hZGQoJ0JMT0ItNScsIGZpbGUsIGkgKyAxLCAnU2VydmVyIGZpbGUvbG93
+            ZGIgcGVyc2lzdGVuY2U7IHN0b3JlIGFwcGxpY2F0aW9uIHJlY29yZHMgaW4gdGhlIHNoYXJlZCBkYXRhYmFzZS4nKQogICAgICAg
+            ICAgICBtID0gcmUubWF0Y2gocicoPzpjb25zdHxsZXR8dmFyKVxzKyhcdyspXHMqPVxzKig/Om5ld1xzKyg/Ok1hcHxTZXQpXHMq
+            XCh8XFtccypcXXxce1xzKlx9KScsIGxpbmUpCiAgICAgICAgICAgIGlmIG0gYW5kIG1hdGNoZXMocidzdG9yZXxkYnxjYWNoZXxz
+            ZXNzaW9uc3xyZWNvcmRzfHVzZXJzfGJvb2tpbmdzfG9yZGVyc3x0ZW5hbnRzJywgbVsxXSkgYW5kICdvc2w6Y2FjaGUgcmVidWls
+            ZGFibGUnIG5vdCBpbiAnXG4nLmpvaW4obGluZXNbbWF4KDAsIGkgLSAxKTppICsgMV0pOgogICAgICAgICAgICAgICAgbmFtZSA9
+            IHJlLmVzY2FwZShtWzFdKQogICAgICAgICAgICAgICAgaWYgbWF0Y2hlcyhyJ1xiJyArIG5hbWUgKyByJ1xzKig/OlwuXHMqKD86
+            c2V0fHB1c2h8YWRkfGRlbGV0ZSlccypcKHxcW1teXF1cbl0qXF1ccyo9KD8hPSkpJywgJ1xuJy5qb2luKGxpbmVzW2kgKyAxOl0p
+            KToKICAgICAgICAgICAgICAgICAgICBzZWxmLmFkZCgnQkxPQi03JywgZmlsZSwgaSArIDEsIGYne21bMV19IGlzIGEgbXV0YWJs
+            ZSBtb2R1bGUgc3RvcmU7IHBlcnNpc3QgcmVjb3JkcyBvciBtYXJrIGEgcmVidWlsZGFibGUgY2FjaGUuJykKCiAgICBkZWYgZXhj
+            ZXB0aW9ucyhzZWxmKToKICAgICAgICBmaWxlID0gc2VsZi5yb290IC8gJ29zbC1kYXRhLWV4Y2VwdGlvbnMuanNvbicKICAgICAg
+            ICBpZiBub3QgZmlsZS5pc19maWxlKCk6CiAgICAgICAgICAgIHJldHVybiAwCiAgICAgICAgdmFsaWQsIHRvZGF5ID0gW10sIGR0
+            LmRhdGUudG9kYXkoKQogICAgICAgIHRyeToKICAgICAgICAgICAgZW50cmllcyA9IGpzb24ubG9hZHMoZmlsZS5yZWFkX3RleHQo
+            KSlbJ2V4Y2VwdGlvbnMnXQogICAgICAgICAgICBpZiBub3QgaXNpbnN0YW5jZShlbnRyaWVzLCBsaXN0KToKICAgICAgICAgICAg
+            ICAgIHJhaXNlIFZhbHVlRXJyb3IoJ2V4Y2VwdGlvbnMgbXVzdCBiZSBhbiBhcnJheScpCiAgICAgICAgZXhjZXB0IChWYWx1ZUVy
+            cm9yLCBLZXlFcnJvciwgVHlwZUVycm9yKSBhcyBleGM6CiAgICAgICAgICAgIHNlbGYuYWRkKCdFWEMtSU5WQUxJRCcsIGZpbGUu
+            bmFtZSwgMSwgZidJbnZhbGlkIGV4Y2VwdGlvbnMgSlNPTjoge2V4Y307IGZpeCB0aGUgZXhjZXB0aW9ucyBmaWxlLicpCiAgICAg
+            ICAgICAgIHJldHVybiAwCiAgICAgICAgZm9yIGUgaW4gZW50cmllczoKICAgICAgICAgICAgZXhwaXJ5LCBlcnJvciA9IE5vbmUs
+            ICcnCiAgICAgICAgICAgIHRyeToKICAgICAgICAgICAgICAgIGRhdGVfdGV4dCA9IGUuZ2V0KCdleHBpcmVzJywgJycpCiAgICAg
+            ICAgICAgICAgICBpZiBub3QgaXNpbnN0YW5jZShkYXRlX3RleHQsIHN0cikgb3Igbm90IHJlLmZ1bGxtYXRjaChyJ1xkezR9LVxk
+            ezJ9LVxkezJ9JywgZGF0ZV90ZXh0KToKICAgICAgICAgICAgICAgICAgICByYWlzZSBWYWx1ZUVycm9yKCdleHBpcnkgbXVzdCBi
+            ZSBZWVlZLU1NLUREJykKICAgICAgICAgICAgICAgIGV4cGlyeSA9IGR0LmRhdGUuZnJvbWlzb2Zvcm1hdChkYXRlX3RleHQpCiAg
+            ICAgICAgICAgICAgICBpZiBub3QgYWxsKGUuZ2V0KGspIGZvciBrIGluICgncmVhc29uJywgJ2FwcHJvdmVyJywgJ2V4cGlyZXMn
+            KSkgb3IgZXhwaXJ5ID4gdG9kYXkgKyBkdC50aW1lZGVsdGEoZGF5cz05MCk6CiAgICAgICAgICAgICAgICAgICAgZXJyb3IgPSAn
+            TWlzc2luZyBhcHByb3ZhbCBmaWVsZHMgb3IgZXhwaXJ5IGV4Y2VlZHMgOTAgZGF5cycKICAgICAgICAgICAgICAgIGlmIG5vdCBl
+            LmdldCgncnVsZScpIG9yIG5vdCAoZS5nZXQoJ3RhYmxlJykgb3IgZS5nZXQoJ3BhdGgnKSk6CiAgICAgICAgICAgICAgICAgICAg
+            ZXJyb3IgPSAnRXhjZXB0aW9uIG5lZWRzIGEgcnVsZSBhbmQgdGFibGUgb3IgcGF0aCcKICAgICAgICAgICAgZXhjZXB0IChWYWx1
+            ZUVycm9yLCBUeXBlRXJyb3IsIEF0dHJpYnV0ZUVycm9yKToKICAgICAgICAgICAgICAgIGVycm9yID0gJ0ludmFsaWQgZXhjZXB0
+            aW9uIGVudHJ5IG9yIGV4cGlyeScKICAgICAgICAgICAgaWYgZXJyb3I6CiAgICAgICAgICAgICAgICBzZWxmLmFkZCgnRVhDLUlO
+            VkFMSUQnLCBmaWxlLm5hbWUsIDEsIGVycm9yICsgJzsgc3VwcGx5IGEgdmFsaWQsIGJvdW5kZWQgYXBwcm92YWwuJykKICAgICAg
+            ICAgICAgaWYgZXhwaXJ5IGFuZCBleHBpcnkgPCB0b2RheToKICAgICAgICAgICAgICAgIHNlbGYuYWRkKCdFWEMtRVhQSVJFRCcs
+            IGZpbGUubmFtZSwgMSwgZiJFeGNlcHRpb24gZm9yIHtlLmdldCgncnVsZScpfSB7ZS5nZXQoJ3RhYmxlJywgZS5nZXQoJ3BhdGgn
+            LCAnJykpfSBleHBpcmVkIHtleHBpcnl9OyByZW5ldyBhcHByb3ZhbCBvciBmaXggdGhlIGZpbmRpbmcuIikKICAgICAgICAgICAg
+            ZWxpZiBleHBpcnkgYW5kIG5vdCBlcnJvcjoKICAgICAgICAgICAgICAgIHZhbGlkLmFwcGVuZChlKQogICAgICAgIGtlcHQsIGV4
+            Y2VwdGVkID0gW10sIDAKICAgICAgICBmb3IgZiBpbiBzZWxmLmZpbmRpbmdzOgogICAgICAgICAgICBpZiBub3QgZlsncnVsZSdd
+            LnN0YXJ0c3dpdGgoJ0VYQy0nKSBhbmQgYW55KGVbJ3J1bGUnXSA9PSBmWydydWxlJ10gYW5kCiAgICAgICAgICAgICAgICAoKGUu
+            Z2V0KCd0YWJsZScpIGFuZCBlWyd0YWJsZSddID09IGZbJ3RhYmxlJ10pIG9yCiAgICAgICAgICAgICAgICAgKGUuZ2V0KCdwYXRo
+            JykgYW5kIGZubWF0Y2guZm5tYXRjaGNhc2UoZlsnZmlsZSddLCBlWydwYXRoJ10pKSkgZm9yIGUgaW4gdmFsaWQpOgogICAgICAg
+            ICAgICAgICAgZXhjZXB0ZWQgKz0gMQogICAgICAgICAgICBlbHNlOgogICAgICAgICAgICAgICAga2VwdC5hcHBlbmQoZikKICAg
+            ICAgICBzZWxmLmZpbmRpbmdzID0ga2VwdAogICAgICAgIHJldHVybiBleGNlcHRlZAoKICAgIGRlZiBzY2FuKHNlbGYpOgogICAg
+            ICAgIGZpbGVzID0gW10KICAgICAgICBmb3IgYmFzZSwgZGlycywgbmFtZXMgaW4gb3Mud2FsayhzZWxmLnJvb3QsIGZvbGxvd2xp
+            bmtzPUZhbHNlKToKICAgICAgICAgICAgZGlyc1s6XSA9IHNvcnRlZChkIGZvciBkIGluIGRpcnMgaWYgZCBub3QgaW4gU0tJUCBh
+            bmQgbm90IChQYXRoKGJhc2UpIC8gZCkuaXNfc3ltbGluaygpKQogICAgICAgICAgICBmb3IgbmFtZSBpbiBzb3J0ZWQobmFtZXMp
+            OgogICAgICAgICAgICAgICAgcCA9IFBhdGgoYmFzZSkgLyBuYW1lCiAgICAgICAgICAgICAgICBpZiBub3QgcC5pc19zeW1saW5r
+            KCkgYW5kIG5hbWUgbm90IGluIExPQ0tGSUxFUyBhbmQgbm90IG5hbWUuZW5kc3dpdGgoJy5taW4uanMnKSBhbmQgcC5zdGF0KCku
+            c3Rfc2l6ZSA8PSAxXzAwMF8wMDA6CiAgICAgICAgICAgICAgICAgICAgZmlsZXMuYXBwZW5kKHAucmVsYXRpdmVfdG8oc2VsZi5y
+            b290KSkKICAgICAgICBmb3IgZmlsZSBpbiBzb3J0ZWQoZmlsZXMpOgogICAgICAgICAgICBleGVtcHQgPSB0ZXN0X3BhdGgoZmls
+            ZSkKICAgICAgICAgICAgaWYgZmlsZS5zdWZmaXgubG93ZXIoKSBpbiB7Jy5kYicsICcuc3FsaXRlJywgJy5zcWxpdGUzJ306CiAg
+            ICAgICAgICAgICAgICBpZiBub3QgZXhlbXB0OgogICAgICAgICAgICAgICAgICAgIHNlbGYuYWRkKCdCTE9CLTInLCBmaWxlLCAx
+            LCBmJ3tmaWxlLm5hbWV9IGRhdGFiYXNlIGFydGlmYWN0OyByZW1vdmUgaXQgYW5kIHBlcnNpc3QgcmVjb3JkcyBpbiB0aGUgc2hh
+            cmVkIGRhdGFiYXNlLicpCiAgICAgICAgICAgICAgICBjb250aW51ZQogICAgICAgICAgICB0ZXh0ID0gKHNlbGYucm9vdCAvIGZp
+            bGUpLnJlYWRfdGV4dChlbmNvZGluZz0ndXRmLTgnLCBlcnJvcnM9J3JlcGxhY2UnKQogICAgICAgICAgICBzZWxmLmRlcGVuZGVu
+            Y2llcyhmaWxlLCB0ZXh0KQogICAgICAgICAgICBpZiBmaWxlLnN1ZmZpeCA9PSAnLnNxbCc6CiAgICAgICAgICAgICAgICBtaWdy
+            YXRpb24gPSAnLmRvd24uJyBub3QgaW4gZmlsZS5uYW1lLmxvd2VyKCkgYW5kIG5vdCBmaWxlLm5hbWUubG93ZXIoKS5lbmRzd2l0
+            aCgnZG93bi5zcWwnKSBhbmQgbm90IGFueSgnc3FsaXRlJyBpbiBwYXJ0Lmxvd2VyKCkgZm9yIHBhcnQgaW4gZmlsZS5wYXJ0cykK
+            ICAgICAgICAgICAgICAgIGZvciBzdG10LCBwb3MgaW4gc3BsaXRfcGFydHMoc3FsX2NsZWFuKHRleHQpKToKICAgICAgICAgICAg
+            ICAgICAgICBsaW5lID0gbGluZV9hdCh0ZXh0LCBwb3MpCiAgICAgICAgICAgICAgICAgICAgc2VsZi5ibG9iX3RhYmxlKHN0bXQs
+            IGZpbGUsIGxpbmUsIHRleHQpCiAgICAgICAgICAgICAgICAgICAgaWYgbWlncmF0aW9uIGFuZCBub3QgZXhlbXB0OgogICAgICAg
+            ICAgICAgICAgICAgICAgICBzZWxmLmRkbChzdG10LCBmaWxlLCBsaW5lKQogICAgICAgICAgICBpZiBmaWxlLnN1ZmZpeCBpbiBT
+            T1VSQ0U6CiAgICAgICAgICAgICAgICBzZWxmLnNvdXJjZShmaWxlLCB0ZXh0LCBleGVtcHQpCiAgICAgICAgc2VsZi5ybHNfZmlu
+            ZGluZ3MoKQogICAgICAgIGV4Y2VwdGVkID0gc2VsZi5leGNlcHRpb25zKCkKICAgICAgICBmaW5kaW5ncyA9IFt7azogZltrXSBm
+            b3IgayBpbiAoJ3J1bGUnLCAnZmlsZScsICdsaW5lJywgJ21lc3NhZ2UnKX0gZm9yIGYgaW4gc2VsZi5maW5kaW5nc10KICAgICAg
+            ICBjb3VudHMgPSB7cnVsZTogc3VtKGZbJ3J1bGUnXSA9PSBydWxlIGZvciBmIGluIGZpbmRpbmdzKSBmb3IgcnVsZSBpbiBSVUxF
+            U30KICAgICAgICByZXR1cm4gZGljdCh2ZXJzaW9uPVNURDYzX1NDQU5fVkVSU0lPTiwgY291bnRzPWNvdW50cywgZXhjZXB0ZWQ9
+            ZXhjZXB0ZWQsIHRvdGFsPWxlbihmaW5kaW5ncyksIGZpbmRpbmdzPWZpbmRpbmdzKQoKCmRlZiBlc2NhcGUodmFsdWUsIHByb3A9
+            RmFsc2UpOgogICAgdmFsdWUgPSBzdHIodmFsdWUpLnJlcGxhY2UoJyUnLCAnJTI1JykucmVwbGFjZSgnXHInLCAnJTBEJykucmVw
+            bGFjZSgnXG4nLCAnJTBBJykKICAgIHJldHVybiB2YWx1ZS5yZXBsYWNlKCc6JywgJyUzQScpLnJlcGxhY2UoJywnLCAnJTJDJykg
+            aWYgcHJvcCBlbHNlIHZhbHVlCgoKZGVmIHJlcG9ydChyZXN1bHQpOgogICAgZm9yIGYgaW4gcmVzdWx0WydmaW5kaW5ncyddWzoy
+            MDBdOgogICAgICAgIHByaW50KGYiOjp3YXJuaW5nIGZpbGU9e2VzY2FwZShmWydmaWxlJ10sIFRydWUpfSxsaW5lPXtmWydsaW5l
+            J119LHRpdGxlPVNURC02MyB7ZlsncnVsZSddfTo6e2VzY2FwZShmWydtZXNzYWdlJ10pfSIpCiAgICBwcmludChmIlNURC02MyB7
+            U1RENjNfU0NBTl9WRVJTSU9OfToge3Jlc3VsdFsndG90YWwnXX0gd2FybmluZ3MsIHtyZXN1bHRbJ2V4Y2VwdGVkJ119IGV4Y2Vw
+            dGVkICh3YXJuLW9ubHkpLiIpCiAgICBwcmludCgnICcuam9pbihmJ3tyfT17bn0nIGZvciByLCBuIGluIHJlc3VsdFsnY291bnRz
+            J10uaXRlbXMoKSkpCiAgICBwcmludCgnTGltaXRhdGlvbnM6IGhldXJpc3RpYyBzY2FuOyBubyBsaXZlIG1vZGU7IGxvY2tmaWxl
+            cyBub3Qgc2Nhbm5lZDsgRE8gYmxvY2tzIGJlc3QtZWZmb3J0LicpCiAgICBzdW1tYXJ5ID0gb3MuZW52aXJvbi5nZXQoJ0dJVEhV
+            Ql9TVEVQX1NVTU1BUlknKQogICAgaWYgc3VtbWFyeToKICAgICAgICBkZWYgbWQodmFsdWUpOgogICAgICAgICAgICByZXR1cm4g
+            c3RyKHZhbHVlKS5yZXBsYWNlKCcmJywgJyZhbXA7JykucmVwbGFjZSgnPCcsICcmbHQ7JykucmVwbGFjZSgnfCcsICcmIzEyNDsn
+            KS5yZXBsYWNlKCdcbicsICcgJykucmVwbGFjZSgnXHInLCAnICcpCiAgICAgICAgd2l0aCBvcGVuKHN1bW1hcnksICdhJywgZW5j
+            b2Rpbmc9J3V0Zi04JykgYXMgb3V0OgogICAgICAgICAgICBvdXQud3JpdGUoZidcbiMgU1RELTYzIGNoZWNrcyAod2Fybi1vbmx5
+            KVxuXG5WZXJzaW9uOiB7U1RENjNfU0NBTl9WRVJTSU9OfVxuXG4nKQogICAgICAgICAgICBvdXQud3JpdGUoJ1dhcm4tb25seSAo
+            cm9sbG91dCBwaGFzZSAxLCBhZG9wdGVkIERlYyA0LCAyMDI2KS4gVGhpcyBjaGVjayBuZXZlciBmYWlscyB0aGUgYnVpbGQuXG5c
+            bicpCiAgICAgICAgICAgIG91dC53cml0ZSgnfCBSdWxlIHwgQ291bnQgfFxufCAtLS0gfCAtLS06IHxcbicpCiAgICAgICAgICAg
+            IGZvciBydWxlLCBjb3VudCBpbiByZXN1bHRbJ2NvdW50cyddLml0ZW1zKCk6CiAgICAgICAgICAgICAgICBvdXQud3JpdGUoZid8
+            IHtydWxlfSB8IHtjb3VudH0gfFxuJykKICAgICAgICAgICAgb3V0LndyaXRlKGYiXG5FeGNlcHRlZDoge3Jlc3VsdFsnZXhjZXB0
+            ZWQnXX0gIFxuVG90YWw6IHtyZXN1bHRbJ3RvdGFsJ119XG5cbiIpCiAgICAgICAgICAgIG91dC53cml0ZSgnfCBSdWxlIHwgRmls
+            ZTpsaW5lIHwgTWVzc2FnZSB8XG58IC0tLSB8IC0tLSB8IC0tLSB8XG4nKQogICAgICAgICAgICBmb3IgZiBpbiByZXN1bHRbJ2Zp
+            bmRpbmdzJ11bOjIwXToKICAgICAgICAgICAgICAgIG91dC53cml0ZShmInwge2ZbJ3J1bGUnXX0gfCB7bWQoZlsnZmlsZSddKX06
+            e2ZbJ2xpbmUnXX0gfCB7bWQoZlsnbWVzc2FnZSddKX0gfFxuIikKICAgICAgICAgICAgb3V0LndyaXRlKCdcbkxpbWl0YXRpb25z
+            OiBoZXVyaXN0aWNzOyBubyBsaXZlIG1vZGU7IGxvY2tmaWxlcyBub3Qgc2Nhbm5lZDsgRE8tYmxvY2sgcGFyc2luZyBiZXN0LWVm
+            Zm9ydC5cbicpCgoKZGVmIG1haW4oYXJndj1Ob25lKToKICAgIHBhcnNlciA9IGFyZ3BhcnNlLkFyZ3VtZW50UGFyc2VyKGRlc2Ny
+            aXB0aW9uPV9fZG9jX18pCiAgICBwYXJzZXIuYWRkX2FyZ3VtZW50KCdyZXBvX3Jvb3QnLCBuYXJncz0nPycsIGRlZmF1bHQ9Jy4n
+            KQogICAgcGFyc2VyLmFkZF9hcmd1bWVudCgnLS1qc29uJywgZGVzdD0nanNvbl9wYXRoJykKICAgIGFyZ3MgPSBwYXJzZXIucGFy
+            c2VfYXJncyhhcmd2KQogICAgcmVzdWx0ID0gU2Nhbm5lcihhcmdzLnJlcG9fcm9vdCkuc2NhbigpCiAgICBpZiBhcmdzLmpzb25f
+            cGF0aDoKICAgICAgICBQYXRoKGFyZ3MuanNvbl9wYXRoKS53cml0ZV90ZXh0KGpzb24uZHVtcHMocmVzdWx0LCBpbmRlbnQ9Mikg
+            KyAnXG4nLCBlbmNvZGluZz0ndXRmLTgnKQogICAgcmVwb3J0KHJlc3VsdCkKICAgIHJldHVybiAwCgoKZGVmIHJ1bihhcmd2PU5v
+            bmUpOgogICAgdHJ5OgogICAgICAgIG1haW4oYXJndikKICAgIGV4Y2VwdCAoRXhjZXB0aW9uLCBTeXN0ZW1FeGl0KSBhcyBleGM6
+            CiAgICAgICAgaWYgbm90IGlzaW5zdGFuY2UoZXhjLCBTeXN0ZW1FeGl0KSBvciBleGMuY29kZToKICAgICAgICAgICAgcHJpbnQo
+            Jzo6d2FybmluZyB0aXRsZT1TVEQtNjMgc2Nhbm5lciBlcnJvcjo6JyArIGVzY2FwZShzdHIoZXhjKSkpCiAgICByZXR1cm4gMAoK
+            CmlmIF9fbmFtZV9fID09ICdfX21haW5fXyc6CiAgICBzeXMuZXhpdChydW4oKSkK
+          STD63_B64
+          python3 /tmp/std63_scan.py .
